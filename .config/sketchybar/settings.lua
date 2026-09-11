@@ -13,7 +13,10 @@ local ui = {
 -- a full `width` of points, replacing the whole line in place, so bass lives at
 -- the left end and treble at the right and nothing scrolls.
 local audio = {
-	width = 525,
+	-- Two notches of the volume keys shorter than the 525 it started at: macOS
+	-- moves the volume in sixteenths, so 525 * 14/16 trims exactly the length the
+	-- idle volume meter gives to two key presses.
+	width = 459,
 	fps = 30,
 	line_width = 2.0,
 	-- Taller than the 22pt islands on purpose: this is free headroom inside the
