@@ -57,4 +57,16 @@ colors.audio = {
 	line_idle = colors.with_alpha(colors.white, 0.3),
 }
 
+-- The now-playing readout leans on weight rather than hue, like the rest of the
+-- bar: the title takes the plain white and the artist drops to grey underneath
+-- it, so the pair reads as one block with an obvious top line. A paused track
+-- stays on screen, since it is still what the player is holding, but both lines
+-- dim so the bar never claims something is playing when it is not.
+colors.media = {
+	title = colors.white,
+	artist = colors.grey,
+	title_paused = colors.with_alpha(colors.white, 0.45),
+	artist_paused = colors.with_alpha(colors.grey, 0.55),
+}
+
 return colors

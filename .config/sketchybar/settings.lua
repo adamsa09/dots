@@ -1,5 +1,7 @@
 local font = require("helpers.default_font")
 
+local config_dir = os.getenv("CONFIG_DIR") or (os.getenv("HOME") .. "/.config/sketchybar")
+
 local ui = {
 	bar_height = 32,
 	item_height = 22,
@@ -13,10 +15,16 @@ local ui = {
 -- a full `width` of points, replacing the whole line in place, so bass lives at
 -- the left end and treble at the right and nothing scrolls.
 local audio = {
-	-- Two notches of the volume keys shorter than the 525 it started at: macOS
-	-- moves the volume in sixteenths, so 525 * 14/16 trims exactly the length the
-	-- idle volume meter gives to two key presses.
-	width = 459,
+	-- The right-hand safe area holds 459pt of line, and the now-playing readout
+	-- to its left is carved out of that same budget rather than added beside it:
+	-- `audio.width + media.width` is always 459, so the pair keeps ending exactly
+	-- where the lone visualizer used to.
+	--
+	-- 328 keeps the quantisation the idle volume meter is built around. macOS
+	-- moves the volume in sixteenths of the 525pt the line started at, so a width
+	-- that is a whole number of those notches (525 * 10/16) means a volume key
+	-- press still moves the meter by a whole notch.
+	width = 328,
 	fps = 30,
 	line_width = 2.0,
 	-- Taller than the 22pt islands on purpose: this is free headroom inside the
@@ -24,6 +32,19 @@ local audio = {
 	-- would mean growing bar_height, which also means bumping yabai's
 	-- `external_bar all:0:46` to match.
 	height = 30,
+}
+
+-- The now-playing readout: the track title with its artist stacked underneath,
+-- immediately left of the visualizer. `width` is the whole footprint, `gap` the
+-- slice of it held empty against the visualizer so the two never crowd; the text
+-- gets what is left. Widening this must narrow `audio.width` by the same amount.
+local media = {
+	width = 131,
+	gap = 8,
+	-- One `osascript` round trip costs ~40ms of CPU, so this is a compromise
+	-- rather than a free number: three seconds is a lag you do not really notice
+	-- on a track change while staying near a percent of one core.
+	poll_seconds = 3,
 }
 
 local sizes = {
@@ -40,6 +61,7 @@ return {
 	ui = ui,
 	font_sizes = sizes,
 	audio = audio,
+	media = media,
 
 	paddings = 3,
 	group_padding = 5,
@@ -52,7 +74,7 @@ return {
 	},
 	binaries = {
 		yabai = os.getenv("YABAI_BIN") or "/opt/homebrew/bin/yabai",
-		audio_level = (os.getenv("CONFIG_DIR") or (os.getenv("HOME") .. "/.config/sketchybar"))
-			.. "/helpers/event_providers/audio_level/bin/audio_level",
+		audio_level = config_dir .. "/helpers/event_providers/audio_level/bin/audio_level",
+		now_playing = config_dir .. "/helpers/now_playing.sh",
 	},
 }
