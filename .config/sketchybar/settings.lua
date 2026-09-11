@@ -8,6 +8,17 @@ local ui = {
 	item_image_corner_radius = 8,
 }
 
+-- The audio visualizer is a sketchybar `graph`, which retains exactly `width`
+-- data points. At 30 redraws a second with 4 points each it advances 120
+-- points/sec, so a 350pt graph holds just under three seconds of history --
+-- enough that individual beats read as separate bulges scrolling leftwards.
+local audio = {
+	width = 350,
+	fps = 30,
+	points_per_frame = 4,
+	line_width = 2.0,
+}
+
 local sizes = {
 	icon = 13.0,
 	icon_medium = 14.0,
@@ -21,6 +32,7 @@ local sizes = {
 return {
 	ui = ui,
 	font_sizes = sizes,
+	audio = audio,
 
 	paddings = 3,
 	group_padding = 5,
@@ -33,5 +45,7 @@ return {
 	},
 	binaries = {
 		yabai = os.getenv("YABAI_BIN") or "/opt/homebrew/bin/yabai",
+		audio_level = (os.getenv("CONFIG_DIR") or (os.getenv("HOME") .. "/.config/sketchybar"))
+			.. "/helpers/event_providers/audio_level/bin/audio_level",
 	},
 }

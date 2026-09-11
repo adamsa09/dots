@@ -48,4 +48,11 @@ colors.island_active = {
 	border_width = 1,
 }
 
+-- The waveform is drawn bare on the transparent bar, so its own alpha is the
+-- only thing distinguishing "playing" from "silent".
+colors.audio = {
+	line = colors.white,
+	line_idle = colors.with_alpha(colors.white, 0.3),
+}
+
 return colors
