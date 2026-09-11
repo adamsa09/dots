@@ -245,6 +245,52 @@ audio_level <graph-item-name> <event-name> <fps> <width-in-points>
    Damping the mids alone could never have achieved this - it makes the kick relatively bigger than
    its neighbours, but does nothing to separate the kick from the bass it is sitting on.
 
+5c3. **Detect beats as discrete events, and apply the gesture AFTER the ballistics.** The per-band
+   onset above is a *continuous* number, which is why the bass end looked busy all the time and why a
+   kick had no headroom left to stand out in. Those are one problem, not two: "less sensitive" and
+   "more aggressive" stop competing once the bass is quiet by default and only a real hit lifts it.
+
+   Spectral flux over a narrow kick band (40-120Hz), thresholded against its own running mean, with a
+   refractory period so one kick cannot fire twice:
+   ```c
+   for (k in kick band) { float rise = mag[k] - prev_mag[k]; if (rise > 0) flux += rise; }
+   bool beat = !silent && flux > g_flux_average * kFluxThreshold
+                       && g_frames_since_beat >= kBeatRefractoryFrames;
+   g_kick_env = beat ? 1.0f : g_kick_env * kKickDecay;
+   g_flux_average += (flux - g_flux_average) * kFluxAvgRate;   // AFTER thresholding
+   ```
+   Only *rising* bins count: an onset is energy appearing, not energy present, so a sustained bass
+   note contributes nothing. Update the running mean after thresholding, or a hit raises the bar it
+   was just measured against.
+
+   **The gesture must be applied after the band ballistics, never through them.** `kBandRelease` is
+   deliberately slow (~0.33s) to stop the spectrum strobing, but that is far too slow for a
+   percussive hit: at 120 BPM the band cannot fall between one kick and the next, which props the
+   bass floor up and destroys the contrast the slam exists to create. This cost 0.42 of contrast when
+   it was inside the loop. Overlay it into a separate render array instead:
+   ```c
+   float value = fmaxf(g_bands[b], g_kick_env * kBassSlamShare * g_band_bassness[b]);  // slam
+   value *= 1.0f + kWholeLinePulse * g_kick_env;                                       // pulse
+   ```
+   In the bass a kick *claims* the height rather than adding to it, so the gesture is the same size
+   every time regardless of the bassline underneath. Everything else swells in sympathy so the rhythm
+   reads across the whole line rather than only in the left quarter.
+
+   Measured live against a ~122 BPM track, watching the bass region:
+
+   | | bass floor | peak | contrast |
+   | --- | --- | --- | --- |
+   | continuous onset only | 0.53 | 0.94 | 0.41 |
+   | discrete beats, gesture inside ballistics | 0.47 | 0.93 | 0.46 |
+   | discrete beats, gesture after ballistics | **0.13** | **1.00** | **0.87** |
+
+   Detector locked to 116 BPM against the track's ~122. Bass/rest-of-line correlation +0.71, with the
+   rest of the line swelling +69% on a slam, confirming the pulse tracks the beat.
+
+   `kFluxThreshold` is the sensitivity dial and it is genuinely two-sided: 1.8 caught under half the
+   beats (55 BPM effective), 1.4 over-fired at 181 BPM and the overlapping gestures pushed the floor
+   back up to 0.22. 1.55 sits on the beat.
+
 5d. **Damp the mids, leave the ends alone.** The movement worth watching lives at the two extremes -
    kick and bass at the bottom, hats and air at the top - while the mids carry vocals, guitars and
    pads that are playing more or less continuously. At equal sensitivity the middle of the line is
@@ -486,9 +532,16 @@ In `audio_level.m`, top of file:
   of the protected bass and treble regions.
 - **Frequency span** → `kFreqMin` / `kFreqMax`. `NUM_BANDS` (48) sets how many independent regions
   the line has.
-- **Kicks not punchy enough** → `kOnsetGain` (3.2) first, then lower `kSustainShareBass` (0.40) to
-  drop the sustained-bass floor further, or raise `kOnsetShareBass` (0.85). `kBandSlowRate` (0.020)
-  sets what "recently" means when deciding a hit is a transient.
+- **Beat firing too often / not often enough** → `kFluxThreshold` (1.55). Two-sided: too high misses
+  beats, too low over-fires and the overlapping gestures raise the floor and *reduce* contrast.
+  `kBeatRefractoryFrames` (4) stops one kick firing twice.
+- **Slam too brief / too long** → `kKickDecay` (0.80 ≈ 430ms, near the top for ~100ms). Below ~0.78
+  the peak lasts a single frame and is hard to see at 30fps.
+- **Beat should spread more or less along the line** → `kWholeLinePulse` (0.35). Zero makes it a
+  bass-only slam.
+- **Bass floor between kicks** → `kSustainShareBass` (0.10) and `kOnsetShareBass` (0.15). These are
+  deliberately low: the discrete slam supplies the punch, so the continuous terms only need to keep
+  the bass from looking dead.
 - **Ripple too dense or too sparse** → `kCarrierCyclesBass` (6) and `kCarrierCyclesTreble` (24),
   interpolated along x so the bass end swells slowly and the treble end shimmers. A kick drawn as
   tight ripples reads as fuzz; the same amplitude drawn as one slow swell reads as a thump.

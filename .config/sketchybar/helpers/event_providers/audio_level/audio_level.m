@@ -104,12 +104,39 @@ static const float kBandFastAttack = 0.60f;
 static const float kBandFastRelease = 0.12f;
 static const float kBandSlowRate = 0.020f;
 static const float kOnsetGain = 3.2f;
-static const float kOnsetShareBass = 0.85f;
+static const float kOnsetShareBass = 0.15f;
 static const float kOnsetShareDefault = 0.35f;
-static const float kSustainShareBass = 0.40f;
+static const float kSustainShareBass = 0.10f;
 static const float kSustainShareDefault = 0.85f;
 // Frequency by which a band stops counting as "bass" for the shares above.
 static const float kBassFadeHz = 500.0f;
+
+// Beat detection. This is deliberately NOT the same thing as the per-band onset
+// above. That produces a continuous number, which is why the bass end used to
+// look busy all the time and a kick had no headroom left to stand out in. This
+// produces discrete *events*: spectral flux in a narrow kick band, compared
+// against its own running average, with a refractory period so one kick cannot
+// fire twice. Quiet between beats and full-scale on one, which is how the line
+// gets calmer and punchier at the same time.
+static const double kKickBandLoHz = 40.0;
+static const double kKickBandHiHz = 120.0;
+// Running mean of the flux, ~1s at 30fps.
+static const float kFluxAvgRate = 0.03f;
+// Flux must exceed that mean by this factor to count as a hit.
+static const float kFluxThreshold = 1.55f;
+// Minimum frames between two beats (~130ms at 30fps), so one kick fires once.
+static const int kBeatRefractoryFrames = 4;
+// Percussive fall of the kick gesture: ~0.07 after 13 frames, so about 430ms,
+// staying near the top for ~100ms so the slam is actually visible at 30fps.
+static const float kKickDecay = 0.80f;
+// How much of the height a detected kick claims in the bass region.
+static const float kBassSlamShare = 1.0f;
+// How much everything else swells in sympathy, so the rhythm reads across the
+// whole line rather than only in the left quarter.
+static const float kWholeLinePulse = 0.35f;
+// A kick also slows the bass carrier, turning the ripple into one big lobe -
+// the same amplitude drawn as a single slow swell reads far more like a thump.
+static const float kKickLobeNarrow = 0.5f;
 
 // Shape of the carrier the envelope rides on. The ripple deliberately gets
 // denser towards the treble end: a kick drawn as tight ripples reads as fuzz,
@@ -513,12 +540,22 @@ static float g_band_edge_bin[NUM_BANDS + 1];
 static float g_band_center_hz[NUM_BANDS];
 static float g_band_weight[NUM_BANDS];
 static float g_band_gamma[NUM_BANDS];
+static float g_band_bassness[NUM_BANDS];
 static float g_band_onset_share[NUM_BANDS];
 static float g_band_sustain_share[NUM_BANDS];
 static float g_band_fast[NUM_BANDS];
 static float g_band_slow[NUM_BANDS];
 static float g_bands[NUM_BANDS];
+static float g_render[NUM_BANDS];
 static float g_reference_db = kSilenceDb;
+
+// Beat detector state.
+static float g_prev_magnitudes[FFT_BINS];
+static int g_kick_bin_lo = 1;
+static int g_kick_bin_hi = 2;
+static float g_flux_average = 0.0f;
+static int g_frames_since_beat = 1000;
+static float g_kick_env = 0.0f;
 
 static bool spectrum_init(double sample_rate) {
   g_fft_setup = vDSP_create_fftsetup(FFT_LOG2, kFFTRadix2);
@@ -526,6 +563,13 @@ static bool spectrum_init(double sample_rate) {
   vDSP_hann_window(g_window, FFT_SIZE, vDSP_HANN_NORM);
 
   double bin_hz = sample_rate / (double)FFT_SIZE;
+
+  g_kick_bin_lo = (int)floor(kKickBandLoHz / bin_hz);
+  g_kick_bin_hi = (int)ceil(kKickBandHiHz / bin_hz);
+  if (g_kick_bin_lo < 1) g_kick_bin_lo = 1;
+  if (g_kick_bin_hi > FFT_BINS) g_kick_bin_hi = FFT_BINS;
+  if (g_kick_bin_hi <= g_kick_bin_lo) g_kick_bin_hi = g_kick_bin_lo + 1;
+
   for (int i = 0; i <= NUM_BANDS; ++i) {
     double t = (double)i / (double)NUM_BANDS;
     // Log spacing: without it, half the display would be devoted to 7-15kHz and
@@ -581,6 +625,7 @@ static bool spectrum_init(double sample_rate) {
     g_band_weight[i] *= 1.0f - (1.0f - kTrebleSwing) * trebleness;
     g_band_gamma[i] = 1.0f + (kMidGamma - 1.0f) * mid;
 
+    g_band_bassness[i] = bassness;
     g_band_onset_share[i] =
         kOnsetShareDefault + (kOnsetShareBass - kOnsetShareDefault) * bassness;
     g_band_sustain_share[i] =
@@ -616,6 +661,17 @@ static float spectrum_update(void) {
   float scale = 1.0f / (float)FFT_SIZE;
   vDSP_vsmul(g_magnitudes, 1, &scale, g_magnitudes, 1, FFT_BINS);
 
+  // Spectral flux over the kick band: only *rising* bins count, because an onset
+  // is energy appearing, not energy present. A sustained bass note holds its
+  // magnitude steady and so contributes nothing here, which is exactly the
+  // discrimination the continuous onset term could not make.
+  float flux = 0.0f;
+  for (int k = g_kick_bin_lo; k < g_kick_bin_hi; ++k) {
+    float rise = g_magnitudes[k] - g_prev_magnitudes[k];
+    if (rise > 0.0f) flux += rise;
+  }
+  memcpy(g_prev_magnitudes, g_magnitudes, sizeof(g_prev_magnitudes));
+
   float frame_max_db = -200.0f;
   float raw_db[NUM_BANDS];
 
@@ -647,6 +703,27 @@ static float spectrum_update(void) {
   if (g_reference_db < kSilenceDb) g_reference_db = kSilenceDb;
 
   bool silent = frame_max_db < kSilenceDb;
+
+  // Threshold the flux against its own recent average, so the detector tracks
+  // whatever the track is doing rather than needing an absolute level.
+  g_frames_since_beat++;
+  bool beat = !silent && flux > 1e-6f &&
+              flux > g_flux_average * kFluxThreshold &&
+              g_frames_since_beat >= kBeatRefractoryFrames;
+  if (beat) {
+    g_frames_since_beat = 0;
+    g_kick_env = 1.0f;
+  } else {
+    g_kick_env *= kKickDecay;
+  }
+  // Update the average *after* thresholding, so a hit does not raise the bar it
+  // was just measured against.
+  g_flux_average += (flux - g_flux_average) * kFluxAvgRate;
+  if (silent) {
+    g_flux_average = 0.0f;
+    g_kick_env = 0.0f;
+  }
+
   for (int b = 0; b < NUM_BANDS; ++b) {
     float level = silent ? 0.0f : 1.0f + (raw_db[b] - g_reference_db) / kRangeDb;
     level = fminf(fmaxf(level, 0.0f), 1.0f);
@@ -676,11 +753,29 @@ static float spectrum_update(void) {
     if (g_band_gamma[b] != 1.0f) target = powf(target, g_band_gamma[b]);
     target *= g_band_weight[b];
 
+
     if (target > g_bands[b]) {
       g_bands[b] += (target - g_bands[b]) * kBandAttack;
     } else {
       g_bands[b] += (target - g_bands[b]) * kBandRelease;
     }
+  }
+
+  // The kick gesture is applied AFTER the ballistics, never through them. The
+  // band release is deliberately slow (~0.33s) to keep the spectrum from
+  // strobing, but that is far too slow for a percussive hit: at 120 BPM the
+  // band cannot fall between one kick and the next, which props the bass floor
+  // up and destroys the contrast the slam exists to create. Overlaying it here
+  // lets the gesture keep its own fast decay.
+  for (int b = 0; b < NUM_BANDS; ++b) {
+    // In the bass a kick claims the height outright rather than adding to what
+    // is already there, so the gesture is the same size every time regardless
+    // of what the bassline underneath happens to be doing.
+    float value = fmaxf(g_bands[b], g_kick_env * kBassSlamShare * g_band_bassness[b]);
+    // Everything else swells in sympathy, so the rhythm reads across the whole
+    // line rather than only in the left quarter.
+    value *= 1.0f + kWholeLinePulse * g_kick_env;
+    g_render[b] = fminf(fmaxf(value, 0.0f), 1.0f);
   }
 
   return frame_max_db;
@@ -811,14 +906,15 @@ int main(int argc, char **argv) {
         if (b0 > NUM_BANDS - 2) b0 = NUM_BANDS - 2;
         if (b0 < 0) b0 = 0;
         float frac = position - (float)b0;
-        float envelope = g_bands[b0] * (1.0f - frac) + g_bands[b0 + 1] * frac;
+        float envelope = g_render[b0] * (1.0f - frac) + g_render[b0 + 1] * frac;
         if (envelope > envelope_peak) envelope_peak = envelope;
 
         // Accumulate the phase as we walk x rather than evaluating a fixed
         // frequency, so the ripple can tighten towards the treble end without a
         // discontinuity where the rate changes.
+        float bass_cycles = kCarrierCyclesBass * (1.0f - kKickLobeNarrow * g_kick_env);
         float local_cycles =
-            kCarrierCyclesBass + (kCarrierCyclesTreble - kCarrierCyclesBass) * t;
+            bass_cycles + (kCarrierCyclesTreble - bass_cycles) * t;
         sweep_phase += 2.0f * (float)M_PI * local_cycles / (float)width;
 
         float carrier = sinf(sweep_phase + carrier_phase);
@@ -860,11 +956,11 @@ int main(int argc, char **argv) {
       if (++frames_since_report >= fps * 5) {
         frames_since_report = 0;
         log_msg("io_callbacks=%llu io_frames=%llu max_db=%.1f ref_db=%.1f "
-                "bass=%.2f mid=%.2f treble=%.2f active=%d",
+                "bass=%.2f mid=%.2f treble=%.2f kick=%.2f active=%d",
                 (unsigned long long)atomic_load(&g_io_callbacks),
                 (unsigned long long)atomic_load(&g_io_frames), frame_max_db,
                 g_reference_db, g_bands[NUM_BANDS / 8],
-                g_bands[NUM_BANDS / 2], g_bands[NUM_BANDS - NUM_BANDS / 6],
+                g_bands[NUM_BANDS / 2], g_bands[NUM_BANDS - NUM_BANDS / 6], g_kick_env,
                 is_active ? 1 : 0);
       }
 
