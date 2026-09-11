@@ -72,6 +72,21 @@ static const float kReferenceRelease = 0.0015f;
 // Below this the signal is treated as silence and the line goes flat.
 static const float kSilenceDb = -72.0f;
 
+// Mid-range damping. The interesting movement in music lives at the two ends -
+// kick and bass at the bottom, hats and air at the top - while the mids carry
+// vocals, guitars and pads that are on more or less continuously. Leaving the
+// mids at full sensitivity means the middle of the line is never still, which
+// drowns out the ends. Everything between kBassEdgeHz and kTrebleEdgeHz is
+// therefore scaled down and gamma-curved; outside that range nothing changes.
+static const float kBassEdgeHz = 200.0f;
+static const float kTrebleEdgeHz = 4000.0f;
+// Height multiplier at the very centre of the mid range (1.0 = no damping).
+static const float kMidSensitivity = 0.40f;
+// Exponent applied to mid bands. Above 1.0 it suppresses small signals much more
+// than large ones, so the mids still answer a genuinely loud passage but stop
+// reacting to every little thing.
+static const float kMidGamma = 2.2f;
+
 // Shape of the carrier the envelope rides on.
 static const float kCarrierCycles = 15.0f;  // full sine cycles across the width
 static const float kCarrierDriftHz = 0.35f; // slow phase drift, so it shimmers
@@ -467,6 +482,8 @@ static float g_magnitudes[FFT_BINS];
 
 static float g_band_edge_bin[NUM_BANDS + 1];
 static float g_band_center_hz[NUM_BANDS];
+static float g_band_weight[NUM_BANDS];
+static float g_band_gamma[NUM_BANDS];
 static float g_bands[NUM_BANDS];
 static float g_reference_db = kSilenceDb;
 
@@ -488,6 +505,24 @@ static bool spectrum_init(double sample_rate) {
       g_band_center_hz[i] = (float)sqrt(freq * next);
     }
   }
+
+  // Damping profile across frequency: untouched below kBassEdgeHz and above
+  // kTrebleEdgeHz, smoothly strongest right in the middle of the mid range. The
+  // half-sine gives a gentle shoulder instead of an audible step at the edges,
+  // and it is computed in log-frequency so the curve sits where the ear (and the
+  // log-spaced display) puts it.
+  float low = log2f(kBassEdgeHz);
+  float high = log2f(kTrebleEdgeHz);
+  for (int i = 0; i < NUM_BANDS; ++i) {
+    float here = log2f(g_band_center_hz[i]);
+    float mid = 0.0f;
+    if (here > low && here < high) {
+      mid = sinf((float)M_PI * (here - low) / (high - low));
+    }
+    g_band_weight[i] = 1.0f - (1.0f - kMidSensitivity) * mid;
+    g_band_gamma[i] = 1.0f + (kMidGamma - 1.0f) * mid;
+  }
+
   return true;
 }
 
@@ -552,6 +587,12 @@ static float spectrum_update(void) {
     float target =
         silent ? 0.0f : 1.0f + (raw_db[b] - g_reference_db) / kRangeDb;
     target = fminf(fmaxf(target, 0.0f), 1.0f);
+
+    // Gamma first, then height. The exponent is what actually makes the mids
+    // less *sensitive* - it pushes small values down hard while leaving a loud
+    // passage nearly untouched - and the weight then caps how tall they can get.
+    if (g_band_gamma[b] != 1.0f) target = powf(target, g_band_gamma[b]);
+    target *= g_band_weight[b];
 
     if (target > g_bands[b]) {
       g_bands[b] += (target - g_bands[b]) * kBandAttack;

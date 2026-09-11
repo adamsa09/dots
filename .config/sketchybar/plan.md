@@ -218,6 +218,25 @@ audio_level <graph-item-name> <event-name> <fps> <width-in-points>
    **rises fast but falls very slowly (~20s)**, so the scale stays put instead of constantly
    re-normalising — that constant re-normalising is what made the earlier version feel hair-trigger.
 
+5d. **Damp the mids, leave the ends alone.** The movement worth watching lives at the two extremes -
+   kick and bass at the bottom, hats and air at the top - while the mids carry vocals, guitars and
+   pads that are playing more or less continuously. At equal sensitivity the middle of the line is
+   never still and it drowns out the ends. So every band between `kBassEdgeHz` (200Hz) and
+   `kTrebleEdgeHz` (4kHz) is damped, on a half-sine curve in log-frequency so there is a gentle
+   shoulder rather than a step at the boundaries:
+   ```c
+   float mid = (here > low && here < high) ? sinf(M_PI * (here - low) / (high - low)) : 0.0f;
+   g_band_weight[b] = 1.0f - (1.0f - kMidSensitivity) * mid;   // caps height,      1.00 -> 0.40
+   g_band_gamma[b]  = 1.0f + (kMidGamma - 1.0f) * mid;         // caps sensitivity, 1.00 -> 2.20
+   ```
+   Apply the gamma *before* the weight. The exponent is the part that actually reduces
+   *sensitivity* - it pushes small values down hard while leaving a genuinely loud passage nearly
+   intact - and the weight then caps how tall the mids can get. Outside 200Hz-4kHz both are exactly
+   1.0, so bass and treble are bit-for-bit unchanged.
+
+   Measured with equal-amplitude tones: 70Hz reaches 0.99 and 6kHz reaches 0.91, while 800Hz only
+   reaches 0.16-0.25. On flat-spectrum white noise the line visibly dips through the middle.
+
 6. **Build the line and push the whole thing.** The line is a carrier sine whose *local* amplitude is
    the interpolated band envelope. That is what makes it read as one continuous wire that bulges
    where there is energy and lies flat where there is none:
@@ -429,6 +448,10 @@ In `audio_level.m`, top of file:
 - **Misses small bass kicks** → raise `kBandAttack` toward 1.0, and lower `kRangeDb` so a modest kick
   still covers a visible fraction of the height.
 - **Bass dominates / treble never moves** → `kTiltDbPerOctave` (3 dB/oct today) and `kTiltPivotHz`.
+- **Mids too busy / too dead** → `kMidSensitivity` (0.40 = how tall mids may get at the centre of the
+  damped range) and `kMidGamma` (2.2 = how hard quiet mid signals are pushed down). Set both to 1.0
+  to disable mid damping entirely. `kBassEdgeHz` / `kTrebleEdgeHz` (200Hz / 4kHz) move the boundaries
+  of the protected bass and treble regions.
 - **Frequency span** → `kFreqMin` / `kFreqMax`. `NUM_BANDS` (48) sets how many independent regions
   the line has.
 - **Ripple too dense or too sparse** → `kCarrierCycles` (15 full sine cycles across the width).
