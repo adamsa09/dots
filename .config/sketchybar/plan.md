@@ -218,6 +218,33 @@ audio_level <graph-item-name> <event-name> <fps> <width-in-points>
    **rises fast but falls very slowly (~20s)**, so the scale stays put instead of constantly
    re-normalising — that constant re-normalising is what made the earlier version feel hair-trigger.
 
+5c2. **Score the transient separately from the sustained level.** This is what actually makes kicks
+   prominent, and it is worth being explicit about why the obvious approach fails: a kick and the
+   bassline underneath it occupy the *same bands*, so scoring a band purely on how much energy it
+   holds makes the two look identical and the kick disappears. Each band therefore carries its own
+   fast/slow envelope pair, and the gap between them - the onset - is scored separately:
+   ```c
+   g_band_fast[b] += (level - g_band_fast[b]) *
+                     (level > g_band_fast[b] ? kBandFastAttack : kBandFastRelease);
+   g_band_slow[b] += (level - g_band_slow[b]) * kBandSlowRate;
+   float onset  = clamp((g_band_fast[b] - g_band_slow[b]) * kOnsetGain, 0, 1);
+   float target = g_band_sustain_share[b] * level + g_band_onset_share[b] * onset;
+   ```
+   The shares are frequency-dependent. In the bass the onset dominates (0.85 onset / 0.40 sustain),
+   so a held bass note only ever reaches 0.40 and the rest of the height is reserved for the attack
+   of a kick. Elsewhere the sustained level dominates (0.85 sustain / 0.35 onset) so pads and hats
+   read normally.
+
+   Measured on a continuous 55Hz bassline with a kick every 0.75s, watching the bass region:
+
+   | | bassline floor | kick peak | contrast |
+   | --- | --- | --- | --- |
+   | sustained level only | 0.85 | 0.92 | **0.07** |
+   | with transient emphasis | 0.38 | 0.86 | **0.48** |
+
+   Damping the mids alone could never have achieved this - it makes the kick relatively bigger than
+   its neighbours, but does nothing to separate the kick from the bass it is sitting on.
+
 5d. **Damp the mids, leave the ends alone.** The movement worth watching lives at the two extremes -
    kick and bass at the bottom, hats and air at the top - while the mids carry vocals, guitars and
    pads that are playing more or less continuously. At equal sensitivity the middle of the line is
@@ -305,6 +332,7 @@ local audio = {
 	width = 525,            -- graph width in points; also the number of data points retained
 	fps = 30,               -- full-line redraws per second
 	line_width = 2.0,
+	height = 30,            -- taller than the 22pt islands; free headroom in the 32pt bar
 }
 ```
 Export it from the returned table, and add
@@ -438,6 +466,10 @@ In `settings.lua`:
 
 - Line too short / too long → `width` (525 today). The x axis is frequency, so a wider line simply
   spreads the same 40Hz–15kHz across more pixels; it does not show "more history".
+- Not enough swing → `height` (30 today). Anything up to ~30 is free headroom inside the existing
+  32pt bar and changes nothing else. Going beyond that means raising `ui.bar_height` in
+  `settings.lua` **and** bumping `external_bar all:0:46` in `~/.config/yabai/yabairc` to match,
+  or windows will sit underneath the bar.
 
 In `audio_level.m`, top of file:
 
@@ -454,8 +486,15 @@ In `audio_level.m`, top of file:
   of the protected bass and treble regions.
 - **Frequency span** → `kFreqMin` / `kFreqMax`. `NUM_BANDS` (48) sets how many independent regions
   the line has.
-- **Ripple too dense or too sparse** → `kCarrierCycles` (15 full sine cycles across the width).
+- **Kicks not punchy enough** → `kOnsetGain` (3.2) first, then lower `kSustainShareBass` (0.40) to
+  drop the sustained-bass floor further, or raise `kOnsetShareBass` (0.85). `kBandSlowRate` (0.020)
+  sets what "recently" means when deciding a hit is a transient.
+- **Ripple too dense or too sparse** → `kCarrierCyclesBass` (6) and `kCarrierCyclesTreble` (24),
+  interpolated along x so the bass end swells slowly and the treble end shimmers. A kick drawn as
+  tight ripples reads as fuzz; the same amplitude drawn as one slow swell reads as a thump.
   `kCarrierDriftHz` is the slow shimmer; set it to 0 for a standing wave.
+- **Treble competing with the kick** → `kTrebleSwing` (0.65 = treble caps at 65% of the bass end's
+  height, so a kick is always the tallest event on the line).
 - **Wave too tall / too shallow** → `kMaxSwing` (0.45 nearly fills the 22pt item height).
 
 ## Files touched

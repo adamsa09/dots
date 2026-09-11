@@ -13,7 +13,7 @@ local graph = sbar.add("graph", "audio.graph", audio.width, {
 		line_width = audio.line_width,
 	},
 	background = {
-		height = settings.ui.item_height,
+		height = audio.height,
 		color = colors.transparent, -- bare line, no island
 		border_width = 0,
 		corner_radius = 0,

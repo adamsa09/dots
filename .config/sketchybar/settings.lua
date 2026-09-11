@@ -16,6 +16,11 @@ local audio = {
 	width = 525,
 	fps = 30,
 	line_width = 2.0,
+	-- Taller than the 22pt islands on purpose: this is free headroom inside the
+	-- 32pt bar, and swing is the whole point of the visualizer. Going beyond ~30
+	-- would mean growing bar_height, which also means bumping yabai's
+	-- `external_bar all:0:46` to match.
+	height = 30,
 }
 
 local sizes = {

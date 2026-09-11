@@ -86,9 +86,38 @@ static const float kMidSensitivity = 0.40f;
 // than large ones, so the mids still answer a genuinely loud passage but stop
 // reacting to every little thing.
 static const float kMidGamma = 2.2f;
+// The treble end stays lively but is capped below the bass end, so a kick is
+// always the tallest thing on the line.
+static const float kTrebleSwing = 0.65f;
+static const float kTrebleFadeHz = 6000.0f;
 
-// Shape of the carrier the envelope rides on.
-static const float kCarrierCycles = 15.0f;  // full sine cycles across the width
+// Transient emphasis - the actual reason kicks now stand out. A kick and a
+// sustained bassline occupy the SAME bands, so scoring a band purely on how much
+// energy it holds makes the two look alike and the kick disappears into the
+// bass. Each band therefore also carries fast/slow envelopes, and their
+// difference (the onset) is scored separately from the sustained level.
+//
+// In the bass the onset dominates: a held bass note only reaches
+// kSustainShareBass, leaving most of the height for the attack of a kick.
+// Elsewhere the sustained level dominates, so pads and hats read normally.
+static const float kBandFastAttack = 0.60f;
+static const float kBandFastRelease = 0.12f;
+static const float kBandSlowRate = 0.020f;
+static const float kOnsetGain = 3.2f;
+static const float kOnsetShareBass = 0.85f;
+static const float kOnsetShareDefault = 0.35f;
+static const float kSustainShareBass = 0.40f;
+static const float kSustainShareDefault = 0.85f;
+// Frequency by which a band stops counting as "bass" for the shares above.
+static const float kBassFadeHz = 500.0f;
+
+// Shape of the carrier the envelope rides on. The ripple deliberately gets
+// denser towards the treble end: a kick drawn as tight ripples reads as fuzz,
+// whereas the same amplitude drawn as one slow swell reads as a thump. These are
+// spatial rates in "cycles across the whole width", interpolated along x, so the
+// line is a smooth chirp with no seam in the middle.
+static const float kCarrierCyclesBass = 6.0f;
+static const float kCarrierCyclesTreble = 24.0f;
 static const float kCarrierDriftHz = 0.35f; // slow phase drift, so it shimmers
 static const float kMaxSwing = 0.45f;       // max deflection either side of centre
 
@@ -484,6 +513,10 @@ static float g_band_edge_bin[NUM_BANDS + 1];
 static float g_band_center_hz[NUM_BANDS];
 static float g_band_weight[NUM_BANDS];
 static float g_band_gamma[NUM_BANDS];
+static float g_band_onset_share[NUM_BANDS];
+static float g_band_sustain_share[NUM_BANDS];
+static float g_band_fast[NUM_BANDS];
+static float g_band_slow[NUM_BANDS];
 static float g_bands[NUM_BANDS];
 static float g_reference_db = kSilenceDb;
 
@@ -513,14 +546,45 @@ static bool spectrum_init(double sample_rate) {
   // log-spaced display) puts it.
   float low = log2f(kBassEdgeHz);
   float high = log2f(kTrebleEdgeHz);
+  float bass_fade = log2f(kBassFadeHz);
+  float treble_fade = log2f(kTrebleFadeHz);
+
   for (int i = 0; i < NUM_BANDS; ++i) {
     float here = log2f(g_band_center_hz[i]);
+
     float mid = 0.0f;
     if (here > low && here < high) {
       mid = sinf((float)M_PI * (here - low) / (high - low));
     }
+
+    // How much this band counts as bass (1 at/below kBassEdgeHz, 0 from
+    // kBassFadeHz up) and as treble (0 at/below kTrebleEdgeHz, 1 from
+    // kTrebleFadeHz up). Raised cosines so nothing steps.
+    float bassness = 1.0f;
+    if (here >= bass_fade) {
+      bassness = 0.0f;
+    } else if (here > low) {
+      bassness = 0.5f * (1.0f + cosf((float)M_PI * (here - low) / (bass_fade - low)));
+    }
+
+    float trebleness = 0.0f;
+    if (here >= treble_fade) {
+      trebleness = 1.0f;
+    } else if (here > high) {
+      trebleness =
+          0.5f * (1.0f - cosf((float)M_PI * (here - high) / (treble_fade - high)));
+    }
+
     g_band_weight[i] = 1.0f - (1.0f - kMidSensitivity) * mid;
+    // Cap the treble end below the bass end so a kick is always the tallest
+    // event on the line.
+    g_band_weight[i] *= 1.0f - (1.0f - kTrebleSwing) * trebleness;
     g_band_gamma[i] = 1.0f + (kMidGamma - 1.0f) * mid;
+
+    g_band_onset_share[i] =
+        kOnsetShareDefault + (kOnsetShareBass - kOnsetShareDefault) * bassness;
+    g_band_sustain_share[i] =
+        kSustainShareDefault + (kSustainShareBass - kSustainShareDefault) * bassness;
   }
 
   return true;
@@ -584,8 +648,26 @@ static float spectrum_update(void) {
 
   bool silent = frame_max_db < kSilenceDb;
   for (int b = 0; b < NUM_BANDS; ++b) {
-    float target =
-        silent ? 0.0f : 1.0f + (raw_db[b] - g_reference_db) / kRangeDb;
+    float level = silent ? 0.0f : 1.0f + (raw_db[b] - g_reference_db) / kRangeDb;
+    level = fminf(fmaxf(level, 0.0f), 1.0f);
+
+    // Per-band transient detection. The fast envelope chases the attack, the
+    // slow one represents what this band has been holding; the gap is the onset.
+    // A sustained bass note drives both equally and so scores no onset at all,
+    // while the leading edge of a kick spikes the fast one and lights this up.
+    if (level > g_band_fast[b]) {
+      g_band_fast[b] += (level - g_band_fast[b]) * kBandFastAttack;
+    } else {
+      g_band_fast[b] += (level - g_band_fast[b]) * kBandFastRelease;
+    }
+    g_band_slow[b] += (level - g_band_slow[b]) * kBandSlowRate;
+
+    float onset = (g_band_fast[b] - g_band_slow[b]) * kOnsetGain;
+    onset = fminf(fmaxf(onset, 0.0f), 1.0f);
+
+    // In the bass the onset carries most of the height and the sustained level
+    // little, which is what separates the kick from the bassline underneath it.
+    float target = g_band_sustain_share[b] * level + g_band_onset_share[b] * onset;
     target = fminf(fmaxf(target, 0.0f), 1.0f);
 
     // Gamma first, then height. The exponent is what actually makes the mids
@@ -717,6 +799,7 @@ int main(int argc, char **argv) {
 
       int written = snprintf(push_message, message_capacity, "--push %s", graph_name);
       float envelope_peak = 0.0f;
+      float sweep_phase = 0.0f;
 
       for (uint32_t x = 0; x < width; ++x) {
         float t = (width > 1) ? (float)x / (float)(width - 1) : 0.0f;
@@ -731,7 +814,14 @@ int main(int argc, char **argv) {
         float envelope = g_bands[b0] * (1.0f - frac) + g_bands[b0 + 1] * frac;
         if (envelope > envelope_peak) envelope_peak = envelope;
 
-        float carrier = sinf(2.0f * (float)M_PI * kCarrierCycles * t + carrier_phase);
+        // Accumulate the phase as we walk x rather than evaluating a fixed
+        // frequency, so the ripple can tighten towards the treble end without a
+        // discontinuity where the rate changes.
+        float local_cycles =
+            kCarrierCyclesBass + (kCarrierCyclesTreble - kCarrierCyclesBass) * t;
+        sweep_phase += 2.0f * (float)M_PI * local_cycles / (float)width;
+
+        float carrier = sinf(sweep_phase + carrier_phase);
         float value = 0.5f + kMaxSwing * envelope * carrier;
 
         written += snprintf(push_message + written,
