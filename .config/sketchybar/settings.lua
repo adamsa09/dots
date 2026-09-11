@@ -9,13 +9,12 @@ local ui = {
 }
 
 -- The audio visualizer is a sketchybar `graph`, which retains exactly `width`
--- data points. At 30 redraws a second with 4 points each it advances 120
--- points/sec, so a 350pt graph holds just under three seconds of history --
--- enough that individual beats read as separate bulges scrolling leftwards.
+-- data points. The x axis is frequency, not time: every frame the helper pushes
+-- a full `width` of points, replacing the whole line in place, so bass lives at
+-- the left end and treble at the right and nothing scrolls.
 local audio = {
-	width = 350,
+	width = 525,
 	fps = 30,
-	points_per_frame = 4,
 	line_width = 2.0,
 }
 

@@ -1,18 +1,24 @@
-// Taps system audio output with a CoreAudio process tap and streams a 0..1
-// envelope into a sketchybar graph item, so the bar can draw a waveform that
-// oscillates with whatever the Mac is playing.
+// Taps system audio output with a CoreAudio process tap and draws a live
+// spectrum into a sketchybar graph item.
 //
-//   audio_level <graph-item-name> <event-name> <fps> <points-per-frame>
+//   audio_level <graph-item-name> <event-name> <fps> <width-in-points>
 //
-// The graph values are centred on 0.5 and traced by a running oscillator whose
-// amplitude and frequency both follow the measured level, so the bar draws a
-// single continuous line that wiggles harder and faster as the audio gets
-// louder, and relaxes flat to the centre in silence.
+// The x axis is FREQUENCY, not time. Bass sits on the left, treble on the right,
+// and each section of the line ripples according to the energy in its own band,
+// so a kick swells the left end while a hi-hat flickers the right. Nothing
+// scrolls: every frame pushes a full `width` worth of points, which replaces the
+// graph's entire ring buffer in place rather than shifting one sample in from
+// the edge.
+//
+// The line itself is a carrier sine whose local amplitude is the (smoothed)
+// spectrum, which is what makes it read as one continuous wire that bulges where
+// there is energy and lies flat where there is none.
 
 #import <Foundation/Foundation.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreAudio/CATapDescription.h>
 #import <CoreAudio/AudioHardwareTapping.h>
+#import <Accelerate/Accelerate.h>
 
 #include <math.h>
 #include <pthread.h>
@@ -26,33 +32,51 @@
 #include "../sketchybar.h"
 
 // -----------------------------------------------------------------------------
-// Tunables that are not worth an argv slot
+// Analysis parameters
 // -----------------------------------------------------------------------------
 
-// Anything quieter than this many dBFS maps to a flat line.
-static const float kDbFloor = -60.0f;
-// Per-point decay, so the line falls off smoothly instead of snapping to zero.
-static const float kDecay = 0.85f;
+// 2048 samples at 48kHz is a ~43ms window with ~23Hz bins: fine enough to
+// separate a kick from a bassline, short enough that the line still feels live.
+#define FFT_SIZE 2048
+#define FFT_LOG2 11
+#define FFT_BINS (FFT_SIZE / 2)
 
-// Beat detection. Driving the wave from absolute loudness does not work: music is
-// mastered to sit near the top of the scale, so the line just pins at full swing
-// for the whole song. What reads as "moving with the beat" is how far *this
-// moment* rises above the song's own recent average, so we keep two envelopes and
-// draw the gap between them.
-//
-// The fast envelope snaps up on a transient and falls back over ~150ms, so each
-// kick gets its own bulge. The slow envelope drifts over ~2s and represents "how
-// loud this song generally is", which is what makes a quiet track and a loud
-// track both animate the same amount.
-static const float kFastAttack = 0.45f;
-static const float kFastRelease = 0.06f;
-static const float kSlowRate = 0.004f;
-// How much of a gap between the two envelopes counts as a full-scale beat.
-static const float kBeatGain = 5.0f;
-// A steady passage with no transients still breathes a little rather than dying
-// flat; the beat term supplies the rest.
-static const float kBaselineShare = 0.22f;
-static const float kBeatShare = 0.90f;
+// Frequency resolution of the *display*. The FFT gives far more bins than this,
+// but collapsing to a few dozen log-spaced bands is what produces distinct
+// regions that bounce independently instead of per-pixel noise.
+#define NUM_BANDS 48
+static const double kFreqMin = 40.0;
+static const double kFreqMax = 15000.0;
+
+// Music has far more energy at the bottom, so without a tilt the bass end pins
+// at full height and the treble end never moves. This lifts the high bands by
+// kTiltDbPerOctave for every octave above the pivot.
+static const float kTiltDbPerOctave = 3.0f;
+static const float kTiltPivotHz = 250.0f;
+
+// How many dB below the running reference counts as "flat". A wider window makes
+// the line calmer and more selective; a narrower one makes everything twitch.
+static const float kRangeDb = 45.0f;
+
+// Per-band ballistics. Fast attack so a kick registers on the frame it lands,
+// slower release so the bulge visibly falls away instead of strobing.
+static const float kBandAttack = 0.55f;
+static const float kBandRelease = 0.10f;
+
+// The reference level the whole display is scaled against. It rises quickly to
+// meet a loud passage but falls very slowly (~20s), so the scale stays put
+// instead of constantly re-normalising - that constant re-normalising is what
+// made the previous version feel hair-trigger.
+static const float kReferenceAttack = 0.25f;
+static const float kReferenceRelease = 0.0015f;
+// Below this the signal is treated as silence and the line goes flat.
+static const float kSilenceDb = -72.0f;
+
+// Shape of the carrier the envelope rides on.
+static const float kCarrierCycles = 15.0f;  // full sine cycles across the width
+static const float kCarrierDriftHz = 0.35f; // slow phase drift, so it shimmers
+static const float kMaxSwing = 0.45f;       // max deflection either side of centre
+
 // Envelope level above which we consider audio to be "playing".
 static const float kActiveThreshold = 0.08f;
 // How long the level must stay below the threshold before we report idle.
@@ -61,15 +85,11 @@ static const double kIdleDelaySeconds = 1.5;
 // moment to settle before we rebuild against the new device.
 static const double kDeviceChangeDebounceSeconds = 0.3;
 
-// Shape of the wiggle. The line ripples at kBaseWiggleHz when audio is barely
-// there and speeds up towards kBaseWiggleHz + kLevelWiggleHz when it is loud,
-// swinging at most kMaxSwing either side of the centre line.
-static const float kBaseWiggleHz = 5.0f;
-static const float kLevelWiggleHz = 7.0f;
-static const float kMaxSwing = 0.45f;
-
 #define LOG_PATH "/tmp/sketchybar_audio_level.log"
-#define RING_CAPACITY 2048
+// Power of two so the index masks. Holds ~340ms at 48kHz, comfortably more than
+// the FFT window plus a frame of jitter.
+#define SAMPLE_RING 16384
+#define SAMPLE_RING_MASK (SAMPLE_RING - 1)
 
 // -----------------------------------------------------------------------------
 // Logging - stdout from a sketchybar-spawned child is invisible, so a file is
@@ -113,41 +133,13 @@ static void fourcc(OSStatus status, char out[8]) {
 }
 
 // -----------------------------------------------------------------------------
-// Lock-free SPSC ring buffer: the realtime IO block is the only producer and the
-// pusher loop is the only consumer.
+// Sample ring. The realtime IO block only downmixes to mono and appends here;
+// every bit of analysis happens on the pusher thread, which must never stall the
+// audio callback.
 // -----------------------------------------------------------------------------
 
-static float g_ring[RING_CAPACITY];
-static _Atomic uint32_t g_ring_write = 0;
-static _Atomic uint32_t g_ring_read = 0;
-
-static inline void ring_push(float value) {
-  uint32_t write = atomic_load_explicit(&g_ring_write, memory_order_relaxed);
-  uint32_t read = atomic_load_explicit(&g_ring_read, memory_order_acquire);
-  if (write - read >= RING_CAPACITY) return;  // Full; dropping is better than blocking.
-  g_ring[write % RING_CAPACITY] = value;
-  atomic_store_explicit(&g_ring_write, write + 1, memory_order_release);
-}
-
-static inline bool ring_pop(float *out) {
-  uint32_t read = atomic_load_explicit(&g_ring_read, memory_order_relaxed);
-  uint32_t write = atomic_load_explicit(&g_ring_write, memory_order_acquire);
-  if (read == write) return false;
-  *out = g_ring[read % RING_CAPACITY];
-  atomic_store_explicit(&g_ring_read, read + 1, memory_order_release);
-  return true;
-}
-
-static inline uint32_t ring_count(void) {
-  uint32_t write = atomic_load_explicit(&g_ring_write, memory_order_acquire);
-  uint32_t read = atomic_load_explicit(&g_ring_read, memory_order_relaxed);
-  return write - read;
-}
-
-static inline void ring_drop(uint32_t count) {
-  uint32_t read = atomic_load_explicit(&g_ring_read, memory_order_relaxed);
-  atomic_store_explicit(&g_ring_read, read + count, memory_order_release);
-}
+static float g_samples[SAMPLE_RING];
+static _Atomic uint64_t g_sample_write = 0;
 
 // -----------------------------------------------------------------------------
 // CoreAudio state
@@ -162,18 +154,9 @@ static NSString *g_tap_uuid = nil;
 // reach. The IO block never takes it.
 static pthread_mutex_t g_audio_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Number of input frames that collapse into a single graph point. Written during
-// setup, read by the realtime IO block.
-static _Atomic uint32_t g_frames_per_point = 512;
-// Diagnostics: lets the periodic log distinguish "the IO proc never fires" from
-// "the IO proc fires but the tap only ever hands us silence", which are the two
-// ways this can look identical on the bar (a flat line).
 static _Atomic uint64_t g_io_callbacks = 0;
 static _Atomic uint64_t g_io_frames = 0;
-static _Atomic uint32_t g_peak_millis = 0;
-// Envelope state carried between IO callbacks. Touched only by the IO block.
-static float g_fast_env = 0.0f;
-static float g_slow_env = 0.0f;
+static _Atomic uint32_t g_sample_rate_hz = 48000;
 
 static volatile sig_atomic_t g_should_exit = 0;
 
@@ -331,7 +314,7 @@ static void destroy_aggregate_locked(void) {
 
 // Wraps the tap in a private aggregate device so we can hang an IO proc off it,
 // then starts reading. Rebuilt whenever the default output device changes.
-static bool create_aggregate_locked(uint32_t fps, uint32_t points_per_frame) {
+static bool create_aggregate_locked(void) {
   NSDictionary *tap_entry = @{
     @kAudioSubTapDriftCompensationKey : @YES,
     @kAudioSubTapUIDKey : g_tap_uuid,
@@ -374,11 +357,7 @@ static bool create_aggregate_locked(uint32_t fps, uint32_t points_per_frame) {
   double sample_rate = (status == noErr && format.mSampleRate > 0)
                            ? format.mSampleRate
                            : 48000.0;
-
-  uint32_t frames_per_point =
-      (uint32_t)(sample_rate / (double)(fps * points_per_frame));
-  if (frames_per_point < 1) frames_per_point = 1;
-  atomic_store_explicit(&g_frames_per_point, frames_per_point,
+  atomic_store_explicit(&g_sample_rate_hz, (uint32_t)sample_rate,
                         memory_order_relaxed);
 
   static dispatch_queue_t io_queue = NULL;
@@ -407,15 +386,11 @@ static bool create_aggregate_locked(uint32_t fps, uint32_t points_per_frame) {
 
     atomic_fetch_add_explicit(&g_io_frames, frames, memory_order_relaxed);
 
-    UInt32 block_frames = atomic_load_explicit(&g_frames_per_point,
-                                               memory_order_relaxed);
+    uint64_t write = atomic_load_explicit(&g_sample_write, memory_order_relaxed);
 
-    for (UInt32 start = 0; start < frames; start += block_frames) {
-      UInt32 end = start + block_frames;
-      if (end > frames) end = frames;
-
-      double sum_of_squares = 0.0;
-      uint64_t sample_count = 0;
+    for (UInt32 frame = 0; frame < frames; ++frame) {
+      float sum = 0.0f;
+      uint32_t channels_seen = 0;
 
       // Walking mBuffers with each buffer's own mNumberChannels handles both the
       // interleaved (1 buffer, N channels) and planar (N buffers, 1 channel)
@@ -426,51 +401,17 @@ static bool create_aggregate_locked(uint32_t fps, uint32_t points_per_frame) {
         const float *samples = (const float *)buffer->mData;
         if (!samples) continue;
         UInt32 channels = buffer->mNumberChannels ? buffer->mNumberChannels : 1;
-
-        for (UInt32 frame = start; frame < end; ++frame) {
-          for (UInt32 channel = 0; channel < channels; ++channel) {
-            float sample = samples[frame * channels + channel];
-            sum_of_squares += (double)sample * (double)sample;
-            sample_count++;
-          }
+        for (UInt32 channel = 0; channel < channels; ++channel) {
+          sum += samples[frame * channels + channel];
+          channels_seen++;
         }
       }
 
-      if (sample_count == 0) continue;
-
-      float rms = (float)sqrt(sum_of_squares / (double)sample_count);
-      // A linear RMS scale looks dead on a 22pt-tall graph; dB is what the ear
-      // (and the eye) expects.
-      float db = 20.0f * log10f(fmaxf(rms, 1e-7f));
-      float level = (db - kDbFloor) / (-kDbFloor);
-      level = fminf(fmaxf(level, 0.0f), 1.0f);
-
-      // Two envelopes on the same signal: one that chases transients, one that
-      // represents the song's running loudness.
-      if (level > g_fast_env) {
-        g_fast_env += (level - g_fast_env) * kFastAttack;
-      } else {
-        g_fast_env += (level - g_fast_env) * kFastRelease;
-      }
-      g_slow_env += (level - g_slow_env) * kSlowRate;
-
-      // The gap between them is the beat. On a steady tone the two envelopes
-      // converge and this collapses to zero, which is exactly why a constant sine
-      // no longer drives the line to full swing.
-      float beat = (g_fast_env - g_slow_env) * kBeatGain;
-      beat = fminf(fmaxf(beat, 0.0f), 1.0f);
-
-      float amplitude = kBaselineShare * g_slow_env + kBeatShare * beat;
-      amplitude = fminf(fmaxf(amplitude, 0.0f), 1.0f);
-
-      uint32_t millis = (uint32_t)(amplitude * 1000.0f);
-      uint32_t seen = atomic_load_explicit(&g_peak_millis, memory_order_relaxed);
-      if (millis > seen) {
-        atomic_store_explicit(&g_peak_millis, millis, memory_order_relaxed);
-      }
-
-      ring_push(amplitude);
+      g_samples[(write + frame) & SAMPLE_RING_MASK] =
+          channels_seen ? sum / (float)channels_seen : 0.0f;
     }
+
+    atomic_store_explicit(&g_sample_write, write + frames, memory_order_release);
   };
 
   status = AudioDeviceCreateIOProcIDWithBlock(&g_io_proc_id, g_aggregate_id,
@@ -494,8 +435,8 @@ static bool create_aggregate_locked(uint32_t fps, uint32_t points_per_frame) {
   }
 
   NSString *output_uid = default_output_uid();
-  log_msg("capturing at %.0f Hz, %u frames/point, clock=%s, system output=%s",
-          sample_rate, frames_per_point, clock_uid.UTF8String,
+  log_msg("capturing at %.0f Hz, clock=%s, system output=%s", sample_rate,
+          clock_uid.UTF8String,
           output_uid ? output_uid.UTF8String : "(unknown)");
   return true;
 }
@@ -514,6 +455,115 @@ static void teardown_all(void) {
 }
 
 // -----------------------------------------------------------------------------
+// Spectrum analysis
+// -----------------------------------------------------------------------------
+
+static FFTSetup g_fft_setup;
+static float g_window[FFT_SIZE];
+static float g_windowed[FFT_SIZE];
+static float g_real[FFT_BINS];
+static float g_imag[FFT_BINS];
+static float g_magnitudes[FFT_BINS];
+
+static float g_band_edge_bin[NUM_BANDS + 1];
+static float g_band_center_hz[NUM_BANDS];
+static float g_bands[NUM_BANDS];
+static float g_reference_db = kSilenceDb;
+
+static bool spectrum_init(double sample_rate) {
+  g_fft_setup = vDSP_create_fftsetup(FFT_LOG2, kFFTRadix2);
+  if (!g_fft_setup) return false;
+  vDSP_hann_window(g_window, FFT_SIZE, vDSP_HANN_NORM);
+
+  double bin_hz = sample_rate / (double)FFT_SIZE;
+  for (int i = 0; i <= NUM_BANDS; ++i) {
+    double t = (double)i / (double)NUM_BANDS;
+    // Log spacing: without it, half the display would be devoted to 7-15kHz and
+    // the entire bass range would be crammed into the first couple of points.
+    double freq = kFreqMin * pow(kFreqMax / kFreqMin, t);
+    g_band_edge_bin[i] = (float)(freq / bin_hz);
+    if (i < NUM_BANDS) {
+      double next = kFreqMin * pow(kFreqMax / kFreqMin,
+                                   (double)(i + 1) / (double)NUM_BANDS);
+      g_band_center_hz[i] = (float)sqrt(freq * next);
+    }
+  }
+  return true;
+}
+
+// Runs one FFT over the most recent FFT_SIZE samples and folds the result into
+// g_bands. Returns the loudest band level in dB so the caller can decide whether
+// anything is playing at all.
+static float spectrum_update(void) {
+  uint64_t write = atomic_load_explicit(&g_sample_write, memory_order_acquire);
+  if (write < FFT_SIZE) return -200.0f;
+
+  uint64_t start = write - FFT_SIZE;
+  for (int i = 0; i < FFT_SIZE; ++i) {
+    g_windowed[i] = g_samples[(start + (uint64_t)i) & SAMPLE_RING_MASK];
+  }
+  vDSP_vmul(g_windowed, 1, g_window, 1, g_windowed, 1, FFT_SIZE);
+
+  DSPSplitComplex split = {.realp = g_real, .imagp = g_imag};
+  vDSP_ctoz((const DSPComplex *)g_windowed, 2, &split, 1, FFT_BINS);
+  vDSP_fft_zrip(g_fft_setup, &split, 1, FFT_LOG2, kFFTDirection_Forward);
+
+  // zrip packs Nyquist into imagp[0]; zero it so bin 0 is pure DC and cannot
+  // leak a spurious high-frequency term into the first band.
+  split.imagp[0] = 0.0f;
+  vDSP_zvabs(&split, 1, g_magnitudes, 1, FFT_BINS);
+
+  // zrip returns results scaled by 2, and the Hann window halves the amplitude.
+  float scale = 1.0f / (float)FFT_SIZE;
+  vDSP_vsmul(g_magnitudes, 1, &scale, g_magnitudes, 1, FFT_BINS);
+
+  float frame_max_db = -200.0f;
+  float raw_db[NUM_BANDS];
+
+  for (int b = 0; b < NUM_BANDS; ++b) {
+    int lo = (int)floorf(g_band_edge_bin[b]);
+    int hi = (int)ceilf(g_band_edge_bin[b + 1]);
+    if (lo < 1) lo = 1;
+    if (hi <= lo) hi = lo + 1;
+    if (hi > FFT_BINS) hi = FFT_BINS;
+    if (lo >= FFT_BINS) lo = FFT_BINS - 1;
+
+    float peak = 0.0f;
+    for (int k = lo; k < hi; ++k) peak = fmaxf(peak, g_magnitudes[k]);
+
+    float db = 20.0f * log10f(peak + 1e-9f);
+    db += kTiltDbPerOctave * log2f(g_band_center_hz[b] / kTiltPivotHz);
+    raw_db[b] = db;
+    frame_max_db = fmaxf(frame_max_db, db);
+  }
+
+  // One reference for the whole display, so the *relative* shape across
+  // frequency is preserved. Normalising each band against its own history would
+  // make a near-silent treble band look as loud as the kick.
+  if (frame_max_db > g_reference_db) {
+    g_reference_db += (frame_max_db - g_reference_db) * kReferenceAttack;
+  } else {
+    g_reference_db += (frame_max_db - g_reference_db) * kReferenceRelease;
+  }
+  if (g_reference_db < kSilenceDb) g_reference_db = kSilenceDb;
+
+  bool silent = frame_max_db < kSilenceDb;
+  for (int b = 0; b < NUM_BANDS; ++b) {
+    float target =
+        silent ? 0.0f : 1.0f + (raw_db[b] - g_reference_db) / kRangeDb;
+    target = fminf(fmaxf(target, 0.0f), 1.0f);
+
+    if (target > g_bands[b]) {
+      g_bands[b] += (target - g_bands[b]) * kBandAttack;
+    } else {
+      g_bands[b] += (target - g_bands[b]) * kBandRelease;
+    }
+  }
+
+  return frame_max_db;
+}
+
+// -----------------------------------------------------------------------------
 // main
 // -----------------------------------------------------------------------------
 
@@ -521,7 +571,7 @@ int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc < 5) {
       printf("Usage: %s \"<graph-item-name>\" \"<event-name>\" \"<fps>\" "
-             "\"<points-per-frame>\"\n",
+             "\"<width-in-points>\"\n",
              argv[0]);
       return 1;
     }
@@ -529,16 +579,16 @@ int main(int argc, char **argv) {
     const char *graph_name = argv[1];
     const char *event_name = argv[2];
     uint32_t fps = (uint32_t)atoi(argv[3]);
-    uint32_t points_per_frame = (uint32_t)atoi(argv[4]);
+    uint32_t width = (uint32_t)atoi(argv[4]);
     if (fps == 0) fps = 30;
-    if (points_per_frame == 0) points_per_frame = 4;
+    if (width == 0) width = 350;
 
     alarm(0);
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 
-    log_msg("startup: graph=%s event=%s fps=%u points_per_frame=%u", graph_name,
-            event_name, fps, points_per_frame);
+    log_msg("startup: graph=%s event=%s fps=%u width=%u bands=%d", graph_name,
+            event_name, fps, width, NUM_BANDS);
 
     if (!create_tap()) return 1;
     atexit(teardown_all);
@@ -553,7 +603,7 @@ int main(int argc, char **argv) {
     dispatch_semaphore_t setup_done = dispatch_semaphore_create(0);
     dispatch_async(setup_queue, ^{
       pthread_mutex_lock(&g_audio_lock);
-      bool running = create_aggregate_locked(fps, points_per_frame);
+      bool running = create_aggregate_locked();
       pthread_mutex_unlock(&g_audio_lock);
       if (!running) {
         log_msg("aggregate device setup failed; waiting for a device change");
@@ -566,6 +616,11 @@ int main(int argc, char **argv) {
             dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
       log_msg("audio setup still blocked after 5s; drawing a flat line until it "
               "completes");
+    }
+
+    if (!spectrum_init((double)atomic_load(&g_sample_rate_hz))) {
+      log_msg("vDSP_create_fftsetup failed");
+      return 1;
     }
 
     // Rebuild against the new clock source when the user switches output.
@@ -589,7 +644,7 @@ int main(int argc, char **argv) {
                          listener_queue, ^{
                            pthread_mutex_lock(&g_audio_lock);
                            destroy_aggregate_locked();
-                           create_aggregate_locked(fps, points_per_frame);
+                           create_aggregate_locked();
                            pthread_mutex_unlock(&g_audio_lock);
                          });
         });
@@ -599,61 +654,64 @@ int main(int argc, char **argv) {
     snprintf(event_message, sizeof(event_message), "--add event '%s'", event_name);
     sketchybar(event_message);
 
-    // One --push carries every point for the frame, so the bar redraws `fps`
-    // times a second while the waveform advances `fps * points_per_frame`
-    // points a second.
-    size_t message_capacity = 64 + strlen(graph_name) + points_per_frame * 12;
+    // One --push per frame carrying a full `width` of points. Pushing exactly
+    // `width` values advances the graph's ring by a full lap, so the whole line
+    // is replaced in place and nothing appears to scroll in from the edge.
+    size_t message_capacity = 64 + strlen(graph_name) + (size_t)width * 8;
     char *push_message = malloc(message_capacity);
     if (!push_message) return 1;
 
-    float phase = 0.0f;
-    float last_level = 0.0f;
+    float carrier_phase = 0.0f;
     bool is_active = false;
     double last_loud_time = 0.0;
     uint32_t frames_since_report = 0;
+    bool was_flat = false;
     const useconds_t frame_interval = (useconds_t)(1000000.0 / (double)fps);
 
     while (!g_should_exit) {
-      // If the producer has run ahead (clock drift, a stalled frame), skip the
-      // backlog rather than letting the waveform lag behind the audio.
-      uint32_t backlog = ring_count();
-      if (backlog > points_per_frame * 4) {
-        ring_drop(backlog - points_per_frame);
-      }
+      float frame_max_db = spectrum_update();
+
+      carrier_phase += 2.0f * (float)M_PI * kCarrierDriftHz / (float)fps;
+      if (carrier_phase > 2.0f * (float)M_PI) carrier_phase -= 2.0f * (float)M_PI;
 
       int written = snprintf(push_message, message_capacity, "--push %s", graph_name);
-      float frame_peak = 0.0f;
+      float envelope_peak = 0.0f;
 
-      for (uint32_t point = 0; point < points_per_frame; ++point) {
-        float level;
-        if (!ring_pop(&level)) level = last_level * kDecay;
-        last_level = level;
-        if (level > frame_peak) frame_peak = level;
+      for (uint32_t x = 0; x < width; ++x) {
+        float t = (width > 1) ? (float)x / (float)(width - 1) : 0.0f;
 
-        // A continuous oscillator rather than a per-point sign flip. Flipping the
-        // sign every point put adjacent samples at opposite extremes, which at
-        // this scale draws as a picket fence of vertical bars instead of a
-        // curve. Advancing a phase instead keeps neighbouring points close
-        // together, so the graph renders as one line that wiggles: the audio
-        // drives how far it swings and how tightly it ripples, and silence
-        // collapses the amplitude to zero, leaving it flat at the centre.
-        float wiggle_hz = kBaseWiggleHz + level * kLevelWiggleHz;
-        phase += 2.0f * (float)M_PI * wiggle_hz / (float)(fps * points_per_frame);
-        if (phase > 2.0f * (float)M_PI) phase -= 2.0f * (float)M_PI;
+        // Interpolate between adjacent bands so the envelope is a smooth curve
+        // rather than 48 visible steps.
+        float position = t * (float)(NUM_BANDS - 1);
+        int b0 = (int)position;
+        if (b0 > NUM_BANDS - 2) b0 = NUM_BANDS - 2;
+        if (b0 < 0) b0 = 0;
+        float frac = position - (float)b0;
+        float envelope = g_bands[b0] * (1.0f - frac) + g_bands[b0 + 1] * frac;
+        if (envelope > envelope_peak) envelope_peak = envelope;
 
-        float value = 0.5f + kMaxSwing * level * sinf(phase);
+        float carrier = sinf(2.0f * (float)M_PI * kCarrierCycles * t + carrier_phase);
+        float value = 0.5f + kMaxSwing * envelope * carrier;
 
         written += snprintf(push_message + written,
-                            message_capacity - (size_t)written, " %.4f", value);
+                            message_capacity - (size_t)written, " %.3f", value);
       }
 
-      sketchybar(push_message);
+      // The bar is always running, so do not spend a 525-point message and a
+      // full graph redraw 30 times a second describing a line that is already
+      // flat. Once silence has settled the frame is skipped entirely; the first
+      // frame of silence still goes out so the line actually lands flat.
+      bool flat = envelope_peak <= 0.0005f;
+      if (!flat || !was_flat) {
+        sketchybar(push_message);
+      }
+      was_flat = flat;
 
       struct timespec now_spec;
       clock_gettime(CLOCK_MONOTONIC, &now_spec);
       double now = (double)now_spec.tv_sec + (double)now_spec.tv_nsec / 1e9;
 
-      if (frame_peak > kActiveThreshold) last_loud_time = now;
+      if (envelope_peak > kActiveThreshold) last_loud_time = now;
       bool should_be_active = (now - last_loud_time) < kIdleDelaySeconds;
 
       // Only on transitions - the item animates its colour on each of these.
@@ -666,14 +724,17 @@ int main(int argc, char **argv) {
       }
 
       // Periodic health line: callbacks==0 means the IO proc never fired, while
-      // callbacks climbing with peak==0 means the tap is handing us pure silence
-      // (which is what a silently-denied audio permission looks like).
+      // callbacks climbing with a flat spectrum means the tap is handing us pure
+      // silence (which is what a silently-denied audio permission looks like).
       if (++frames_since_report >= fps * 5) {
         frames_since_report = 0;
-        log_msg("io_callbacks=%llu io_frames=%llu peak=%.3f active=%d",
+        log_msg("io_callbacks=%llu io_frames=%llu max_db=%.1f ref_db=%.1f "
+                "bass=%.2f mid=%.2f treble=%.2f active=%d",
                 (unsigned long long)atomic_load(&g_io_callbacks),
-                (unsigned long long)atomic_load(&g_io_frames),
-                atomic_exchange(&g_peak_millis, 0) / 1000.0, is_active ? 1 : 0);
+                (unsigned long long)atomic_load(&g_io_frames), frame_max_db,
+                g_reference_db, g_bands[NUM_BANDS / 8],
+                g_bands[NUM_BANDS / 2], g_bands[NUM_BANDS - NUM_BANDS / 6],
+                is_active ? 1 : 0);
       }
 
       usleep(frame_interval);

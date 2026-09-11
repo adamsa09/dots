@@ -41,5 +41,5 @@ sbar.exec(string.format(
 	"killall audio_level >/dev/null 2>&1; %s audio.graph audio_state %d %d",
 	settings.binaries.audio_level,
 	audio.fps,
-	audio.points_per_frame
+	audio.width
 ))

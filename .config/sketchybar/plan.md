@@ -1,4 +1,4 @@
-# Audio visualizer for sketchybar (bottom-right oscilloscope line)
+# Audio visualizer for sketchybar (bottom-right spectrum line)
 
 ## Step 0 — Write this plan into the repo
 
@@ -15,8 +15,12 @@ screen: transparent (`colors.bar.bg = 0x00000000`), full display width, `height 
 `items/yabai.lua` — and **every single item is `position = "left"`**. The entire right half of the
 bar is empty and unclaimed.
 
-The goal is a **plain white line that oscillates with whatever audio the Mac is playing**, anchored
-to the bottom-right, leaving a transparent gap in the middle that the Dock can pop up into.
+The goal is a **plain white line that ripples with whatever audio the Mac is playing**, anchored to
+the bottom-right, leaving a transparent gap in the middle that the Dock can pop up into.
+
+The x axis is **frequency**: bass at the left end, treble at the right. Sections of the line bulge
+independently according to the energy in their own band, so a kick swells the left while a hi-hat
+flickers the right, and quiet parts of the spectrum stay flat. Nothing scrolls in from the edge.
 
 ### Layout: the simple fix wins — do not re-align the bar
 
@@ -41,7 +45,7 @@ Do **not** touch `bar.lua`, and do **not** touch `external_bar all:0:46` in
 | Decision | Choice |
 | --- | --- |
 | Audio capture | CoreAudio **process tap** (`AudioHardwareCreateProcessTap`) — no drivers, no audio-routing changes |
-| Appearance | **Bare white line, no island background** — oscillates around the vertical centre |
+| Appearance | **Bare white line, no island background** — ripples around the vertical centre, x axis is frequency |
 | Idle behaviour | **Dim to ~30% white** when silent, full white when audio plays |
 
 ### Verified environment facts
@@ -102,6 +106,7 @@ Mirror `cpu_load/makefile`, plus the plist section and ad-hoc signature:
 bin/audio_level: audio_level.m Info.plist ../sketchybar.h | bin
 	clang -fobjc-arc -O3 -o $@ $< \
 		-framework Foundation -framework CoreAudio -framework AudioToolbox \
+		-framework Accelerate \
 		-Wl,-sectcreate,__TEXT,__info_plist,Info.plist
 	codesign --force --sign - --identifier com.adam.sketchybar.audio-level $@
 
@@ -118,8 +123,8 @@ expected and acceptable; the makefile's dependency rule means untouched sources 
 Objective-C (ARC). Invocation signature, matching `cpu_load`'s argv style:
 
 ```
-audio_level <graph-item-name> <event-name> <fps> <points-per-frame>
-# e.g.  audio_level audio.graph audio_state 30 4
+audio_level <graph-item-name> <event-name> <fps> <width-in-points>
+# e.g.  audio_level audio.graph audio_state 30 525
 ```
 
 **Structure:**
@@ -175,62 +180,66 @@ audio_level <graph-item-name> <event-name> <fps> <points-per-frame>
    `AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, dispatch_queue, block)` and
    `AudioDeviceStart(aggID, procID)`.
 
-5. **Inside the IO block — cheap work only.** Slice the incoming frames into sub-blocks of roughly
-   `sampleRate / (fps * points_per_frame)` frames (≈400 frames at 48 kHz / 30 fps / 4 points).
-   For each sub-block compute RMS across all channels, then map to a 0–1 level on a **dB** scale —
-   a linear RMS scale looks dead:
-   ```c
-   float db    = 20.0f * log10f(fmaxf(rms, 1e-7f));   // -140 .. 0
-   float level = (db + 60.0f) / 60.0f;                // -60 dBFS floor
-   level = fminf(fmaxf(level, 0.0f), 1.0f);
+5. **Inside the IO block — cheap work only.** Downmix every frame to mono and append it to a
+   power-of-two circular sample buffer (`g_samples`, 16384 floats) with an atomic write index. That is
+   all the realtime callback does. No FFT, no allocation, no locks: every bit of analysis happens on
+   the pusher thread.
+
+5b. **Analyse the spectrum on the pusher thread, once per frame.** The x axis of this visualizer is
+   **frequency, not time** — bass at the left, treble at the right — so the display is a spectrum,
+   not a history. Using Accelerate/vDSP:
+   ```objc
+   // most recent FFT_SIZE (2048) samples -> Hann window -> real FFT -> magnitudes
+   vDSP_vmul(g_windowed, 1, g_window, 1, g_windowed, 1, FFT_SIZE);
+   vDSP_ctoz((const DSPComplex *)g_windowed, 2, &split, 1, FFT_BINS);
+   vDSP_fft_zrip(g_fft_setup, &split, 1, FFT_LOG2, kFFTDirection_Forward);
+   split.imagp[0] = 0.0f;   // zrip packs Nyquist here; zero it so band 0 is pure DC
+   vDSP_zvabs(&split, 1, g_magnitudes, 1, FFT_BINS);
    ```
-   Apply a decay so the line falls smoothly instead of snapping:
-   `level = fmaxf(level, prev_level * 0.85f); prev_level = level;`
-   Write each resulting level into a **lock-free single-producer/single-consumer ring buffer**
-   (plain `float` array + `atomic_uint` read/write indices). Never call `sketchybar()`, allocate, or
-   take a lock inside the IO block.
+   2048 samples at 48kHz is a ~43ms window with ~23Hz bins — fine enough to separate a kick from a
+   bassline, short enough to still feel live.
 
-5b. **Turn loudness into a beat, not a volume reading.** Driving the wave from the absolute level
-   does not work: music is mastered near the top of the scale, so the line pins at full swing for the
-   whole song and a constant tone looks identical to a drum break. Keep two envelopes on the same
-   signal and draw the *gap* between them:
+   Then collapse 1024 bins into **48 log-spaced bands** between 40Hz and 15kHz. Log spacing is not
+   optional: linear spacing would give half the display to 7–15kHz and cram the entire bass range
+   into the first couple of points. Per band, take the peak magnitude, convert to dB, and add a
+   **tilt** of `kTiltDbPerOctave` per octave above `kTiltPivotHz` — music has far more energy at the
+   bottom, so without a tilt the bass end pins at full height and the treble end never moves.
+
+5c. **Normalise against one shared reference, then apply per-band ballistics.**
    ```c
-   // fast: snaps up on a transient, falls back over ~150ms -> one bulge per kick
-   g_fast_env += (level - g_fast_env) * (level > g_fast_env ? kFastAttack : kFastRelease);
-   // slow: drifts over ~2s -> "how loud is this song generally"
-   g_slow_env += (level - g_slow_env) * kSlowRate;
-
-   float beat = clamp((g_fast_env - g_slow_env) * kBeatGain, 0, 1);
-   float amplitude = clamp(kBaselineShare * g_slow_env + kBeatShare * beat, 0, 1);
+   // one reference for the WHOLE display, so the relative shape across frequency survives
+   g_reference_db += (frame_max_db - g_reference_db) *
+                     (frame_max_db > g_reference_db ? kReferenceAttack : kReferenceRelease);
+   float target = clamp(1.0f + (raw_db[b] - g_reference_db) / kRangeDb, 0, 1);
+   g_bands[b] += (target - g_bands[b]) * (target > g_bands[b] ? kBandAttack : kBandRelease);
    ```
-   On a steady tone the two envelopes converge, `beat` collapses to zero, and the amplitude settles at
-   `kBaselineShare * level` (~0.17 for a loud tone) — a gentle ripple. On a 120 BPM track it swings
-   between ~0.2 and 1.0 once per beat. Normalising against the song's own average is also what makes a
-   quiet track and a loud track animate by the same amount. Push `amplitude`, not `level`, to the ring.
+   Two things matter here. **One shared reference, not per-band AGC**: normalising each band against
+   its own history would make a near-silent treble band look as loud as the kick. And the reference
+   **rises fast but falls very slowly (~20s)**, so the scale stays put instead of constantly
+   re-normalising — that constant re-normalising is what made the earlier version feel hair-trigger.
 
-6. **The pusher loop (main thread), `fps` times per second.** Drain up to `points_per_frame`
-   amplitudes from the ring (pad with the last known value if the ring is short) and trace a
-   **running oscillator** centred on `0.5`, with the beat amplitude driving both how far it swings and
-   how fast it ripples:
+6. **Build the line and push the whole thing.** The line is a carrier sine whose *local* amplitude is
+   the interpolated band envelope. That is what makes it read as one continuous wire that bulges
+   where there is energy and lies flat where there is none:
    ```c
-   float wiggle_hz = kBaseWiggleHz + amplitude * kLevelWiggleHz;   // 5 Hz .. 12 Hz
-   phase += 2.0f * M_PI * wiggle_hz / (fps * points_per_frame);
-   float y = 0.5f + kMaxSwing * amplitude * sinf(phase);           // kMaxSwing = 0.45
+   float envelope = lerp(g_bands[b0], g_bands[b0 + 1], frac);   // smooth across 48 bands
+   float carrier  = sinf(2.0f * M_PI * kCarrierCycles * t + carrier_phase);
+   float value    = 0.5f + kMaxSwing * envelope * carrier;
    ```
-   Silence therefore parks the line flat at `0.5`, dead centre.
+   `carrier_phase` drifts at `kCarrierDriftHz` so the wave shimmers rather than standing still.
 
-   > **Do not flip the sign per point instead.** The first implementation used
-   > `y = 0.5 + sign * 0.5 * level` with `sign` alternating every point. That puts adjacent samples
-   > at opposite extremes, and at 140pt wide the graph draws it as a picket fence of vertical bars —
-   > the stock "audio wave" bar-graph look, not a line. Advancing a phase keeps neighbouring points
-   > close together, which is what makes it render as a single wiggling line.
-
-   Batch all points into **one** message:
+   Push **all `width` values in a single message**. Pushing exactly `width` points advances the
+   graph's ring buffer by a full lap, which replaces the entire line in place — that is what stops it
+   scrolling in from the right edge:
    ```c
-   snprintf(msg, sizeof(msg), "--push %s %.4f %.4f %.4f %.4f", graph_name, y0, y1, y2, y3);
-   sketchybar(msg);
+   snprintf(push_message, cap, "--push %s", graph_name);   // then " %.3f" per point
+   sketchybar(push_message);
    ```
-   Build the value list with a loop so `points-per-frame` stays configurable.
+
+6b. **Skip the push when the line is already flat.** The bar runs all day; do not spend a 525-point
+   message and a full graph redraw 30 times a second describing a flat line. Send the first frame of
+   silence so the line actually lands flat, then skip until there is something to draw. Measured: this
+   takes sketchybar from ~8.6% CPU to **0.0%** while nothing is playing.
 
 7. **Idle/active event, with hysteresis.** Track a rolling max level. Consider audio *active* when
    level > 0.08, and *idle* only after it has stayed below that for ~1.5 s. Fire the event **only on
@@ -274,9 +283,8 @@ item file, matching how `ui`/`font_sizes` are already factored):
 
 ```lua
 local audio = {
-	width = 350,            -- graph width in points; also the number of data points retained
-	fps = 30,               -- sketchybar redraws per second
-	points_per_frame = 4,   -- data points per redraw -> 120 points/sec -> ~2.9s to traverse
+	width = 525,            -- graph width in points; also the number of data points retained
+	fps = 30,               -- full-line redraws per second
 	line_width = 2.0,
 }
 ```
@@ -385,10 +393,14 @@ require("items.audio")
 2. **Data is flowing:** `sketchybar --query audio.graph` shows the item with `graph.color` and the
    expected width; while music plays, run it twice a second apart and confirm the item is present and
    `drawing` is on.
-3. **Visual check with audio:** play something (Spotify / a YouTube tab) and watch the bottom-right —
-   the line should be full-white and visibly oscillating around the vertical centre.
-4. **Visual check while silent:** pause. Within ~1.5 s the line should settle flat and dim to ~30%
-   opacity.
+3. **Frequency axis (the decisive test):** play an exponential sweep from 50Hz to 12kHz and watch
+   where the bulge sits. It must march monotonically from the left end to the right end over the
+   sweep. Measured: peak position moved 0 → 424 of 525 points across a 12s sweep.
+4. **Independent regions:** play a track alternating an isolated 70Hz tone on the beat with an
+   isolated 6kHz tone off the beat. The left and right ends must bulge in anti-phase with a flat gap
+   between them — that is the "some sections wave, others stay flat" behaviour.
+5. **Visual check while silent:** pause. Within ~1.5 s the line should settle flat and dim to ~30%
+   opacity, and `top` should show sketchybar back at ~0% CPU (the flat-line push skip).
 5. **Layout check:** confirm the yabai workspace strip is still hard-left, the visualizer is hard-right,
    and the middle of the bar is empty — then move the mouse to the bottom edge and confirm the Dock
    still pops up into that gap without colliding with either group.
@@ -401,21 +413,27 @@ require("items.audio")
    were never modified, and that yabai window placement is unchanged.
 9. **No log errors:** `cat /tmp/sketchybar_audio_level.log` should be empty or contain only startup info.
 
-### Tuning knobs, all in `settings.lua`
+### Tuning knobs
 
-- Wave too slow/fast across the bar → `points_per_frame` (higher = faster scroll).
-- Too jumpy or too sluggish → the `0.85` decay factor and the `-60.0f` dB floor in `audio_level.m`.
-- Want a filled waveform instead of a bare line → set `graph.fill_color` in `items/audio.lua` to
-  `colors.with_alpha(colors.white, 0.15)`.
-- Wiggle too dense or too sparse across the width → `kBaseWiggleHz` / `kLevelWiggleHz` in
-  `audio_level.m`. These set the ripple in Hz, so widening the graph shows proportionally more cycles
-  unless they come down too.
-- Beats not punchy enough / too twitchy → `kBeatGain` (how big a gap counts as a full beat),
-  `kFastRelease` (how long each bulge lasts), `kSlowRate` (how fast it re-normalises to the song).
-- Steady passages too dead or too busy → `kBaselineShare` vs `kBeatShare`.
-- Wave too tall or too shallow → `kMaxSwing` in `audio_level.m` (0.45 nearly fills the 22pt height).
-- Want a bottom-anchored level meter instead of a wiggling line → in `audio_level.m` step 6,
-  push `level` directly instead of the oscillator expression.
+In `settings.lua`:
+
+- Line too short / too long → `width` (525 today). The x axis is frequency, so a wider line simply
+  spreads the same 40Hz–15kHz across more pixels; it does not show "more history".
+
+In `audio_level.m`, top of file:
+
+- **Not selective enough** (everything moves at once) → lower `kRangeDb`, so only bands near the
+  reference reach full height. Raise it to make more of the spectrum visible at once.
+- **Too twitchy / too hair-trigger** → `kReferenceRelease` is the big one; making it smaller holds the
+  scale still for longer. Then `kBandRelease` for how long each bulge lingers.
+- **Misses small bass kicks** → raise `kBandAttack` toward 1.0, and lower `kRangeDb` so a modest kick
+  still covers a visible fraction of the height.
+- **Bass dominates / treble never moves** → `kTiltDbPerOctave` (3 dB/oct today) and `kTiltPivotHz`.
+- **Frequency span** → `kFreqMin` / `kFreqMax`. `NUM_BANDS` (48) sets how many independent regions
+  the line has.
+- **Ripple too dense or too sparse** → `kCarrierCycles` (15 full sine cycles across the width).
+  `kCarrierDriftHz` is the slow shimmer; set it to 0 for a standing wave.
+- **Wave too tall / too shallow** → `kMaxSwing` (0.45 nearly fills the 22pt item height).
 
 ## Files touched
 
@@ -423,7 +441,7 @@ require("items.audio")
 | --- | --- |
 | `helpers/event_providers/audio_level/audio_level.m` | new — CoreAudio process tap → mach IPC pusher |
 | `helpers/event_providers/audio_level/Info.plist` | new — TCC usage description |
-| `helpers/event_providers/audio_level/makefile` | new — mirrors `cpu_load/makefile` + sign step |
+| `helpers/event_providers/audio_level/makefile` | new — mirrors `cpu_load/makefile`, + Accelerate + sign step |
 | `helpers/event_providers/makefile` | one added line |
 | `items/audio.lua` | new — right-anchored graph item |
 | `items/init.lua` | one added `require` |
