@@ -25,6 +25,10 @@ yabai -m config focus_follows_mouse          off
 
 yabai -m config window_shadow                float
 
+# Window rules
+# Claude is an Electron app; keep it explicitly managed so it always tiles.
+yabai -m rule --add app="^Claude$" manage=on
+
 # Keep the sketchybar spaces visualizer live: sketchybar only reads yabai's
 # state once at startup and thereafter piggybacks on front-app-switched, so
 # space/window changes that don't also change the frontmost app (e.g. moving
@@ -34,5 +38,9 @@ yabai -m signal --add event=window_focused action="sketchybar --trigger yabai_re
 yabai -m signal --add event=window_created action="sketchybar --trigger yabai_refresh"
 yabai -m signal --add event=window_destroyed action="sketchybar --trigger yabai_refresh"
 yabai -m signal --add event=window_moved action="sketchybar --trigger yabai_refresh"
+
+# Rules are otherwise only consulted when a window is created, so re-apply
+# them here to cover windows that already exist when yabai (re)starts.
+yabai -m rule --apply
 
 echo "yabai config loaded"
