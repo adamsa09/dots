@@ -26,8 +26,21 @@ yabai -m config focus_follows_mouse          off
 yabai -m config window_shadow                float
 
 # Window rules
+# iPhone Mirroring reports can-resize=false, so yabai floats it by default.
+# This rule is the handle iphone-mirroring-tiling.sh rewrites to flip the
+# window between tiled and floating; floating is the safe starting state.
+yabai -m rule --add label=iphone_mirroring_manage app="^iPhone Mirroring$" manage=off
+
 # Claude is an Electron app; keep it explicitly managed so it always tiles.
 yabai -m rule --add app="^Claude$" manage=on
+
+# iPhone Mirroring tiles only while it is one of exactly two tiled windows on
+# its space, and floats otherwise. Re-evaluate on anything that can change
+# that count.
+for _event in window_created window_destroyed window_minimized window_deminimized space_changed display_changed; do
+  yabai -m signal --add event="$_event" action="$HOME/.config/yabai/iphone-mirroring-tiling.sh"
+done
+unset _event
 
 # Keep the sketchybar spaces visualizer live: sketchybar only reads yabai's
 # state once at startup and thereafter piggybacks on front-app-switched, so
@@ -40,7 +53,9 @@ yabai -m signal --add event=window_destroyed action="sketchybar --trigger yabai_
 yabai -m signal --add event=window_moved action="sketchybar --trigger yabai_refresh"
 
 # Rules are otherwise only consulted when a window is created, so re-apply
-# them here to cover windows that already exist when yabai (re)starts.
+# them here to cover windows that already exist when yabai (re)starts, then
+# let the script settle iPhone Mirroring for whatever is on its space now.
 yabai -m rule --apply
+"$HOME/.config/yabai/iphone-mirroring-tiling.sh"
 
 echo "yabai config loaded"
