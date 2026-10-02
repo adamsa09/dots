@@ -155,6 +155,9 @@ static const double kIdleDelaySeconds = 1.5;
 // Coalescing delay after a default-output-device change, giving CoreAudio a
 // moment to settle before we rebuild against the new device.
 static const double kDeviceChangeDebounceSeconds = 0.3;
+// How long the IO proc may go without delivering a single frame before the
+// capture chain is assumed dead and rebuilt.
+static const double kStallSeconds = 5.0;
 
 #define LOG_PATH "/tmp/sketchybar_audio_level.log"
 // Power of two so the index masks. Holds ~340ms at 48kHz, comfortably more than
@@ -228,6 +231,8 @@ static pthread_mutex_t g_audio_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_io_callbacks = 0;
 static _Atomic uint64_t g_io_frames = 0;
 static _Atomic uint32_t g_sample_rate_hz = 48000;
+// Set while a watchdog rebuild is queued, so a long stall queues only one.
+static _Atomic bool g_rebuild_pending = false;
 
 static volatile sig_atomic_t g_should_exit = 0;
 
@@ -346,9 +351,11 @@ static NSString *clock_source_uid(void) {
 // Tap / aggregate device lifecycle
 // -----------------------------------------------------------------------------
 
-// Creates the global process tap. Done once: it is the call that needs the
-// "System Audio Recording" permission, and it survives output device changes.
-static bool create_tap(void) {
+// Creates the global process tap. The tap lives inside coreaudiod, so it is
+// recreated on every rebuild rather than once: if coreaudiod restarts, the old
+// tap is gone and an aggregate built around its UUID keeps firing IO callbacks
+// that carry no audio at all.
+static bool create_tap_locked(void) {
   CATapDescription *description =
       [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
   description.name = @"sketchybar-audio-level";
@@ -369,6 +376,13 @@ static bool create_tap(void) {
 
   g_tap_uuid = description.UUID.UUIDString;
   return true;
+}
+
+static void destroy_tap_locked(void) {
+  if (g_tap_id == kAudioObjectUnknown) return;
+  AudioHardwareDestroyProcessTap(g_tap_id);
+  g_tap_id = kAudioObjectUnknown;
+  g_tap_uuid = nil;
 }
 
 static void destroy_aggregate_locked(void) {
@@ -518,11 +532,16 @@ static bool create_aggregate_locked(void) {
 static void teardown_all(void) {
   pthread_mutex_lock(&g_audio_lock);
   destroy_aggregate_locked();
-  if (g_tap_id != kAudioObjectUnknown) {
-    AudioHardwareDestroyProcessTap(g_tap_id);
-    g_tap_id = kAudioObjectUnknown;
-  }
+  destroy_tap_locked();
   pthread_mutex_unlock(&g_audio_lock);
+}
+
+// Tears down and recreates the whole capture chain, tap included.
+static bool rebuild_locked(void) {
+  destroy_aggregate_locked();
+  destroy_tap_locked();
+  if (!create_tap_locked()) return false;
+  return create_aggregate_locked();
 }
 
 // -----------------------------------------------------------------------------
@@ -808,7 +827,10 @@ int main(int argc, char **argv) {
     log_msg("startup: graph=%s event=%s fps=%u width=%u bands=%d", graph_name,
             event_name, fps, width, NUM_BANDS);
 
-    if (!create_tap()) return 1;
+    pthread_mutex_lock(&g_audio_lock);
+    bool tapped = create_tap_locked();
+    pthread_mutex_unlock(&g_audio_lock);
+    if (!tapped) return 1;
     atexit(teardown_all);
 
     // CoreAudio's aggregate-device calls talk to coreaudiod over mach and can
@@ -841,7 +863,8 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    // Rebuild against the new clock source when the user switches output.
+    // Rebuild against the new clock source when the user switches output. The
+    // stall watchdog below rebuilds on this same queue, so the two serialise.
     dispatch_queue_t listener_queue =
         dispatch_queue_create("sketchybar.audio_level.listener",
                               DISPATCH_QUEUE_SERIAL);
@@ -861,8 +884,7 @@ int main(int argc, char **argv) {
                                                  NSEC_PER_SEC)),
                          listener_queue, ^{
                            pthread_mutex_lock(&g_audio_lock);
-                           destroy_aggregate_locked();
-                           create_aggregate_locked();
+                           rebuild_locked();
                            pthread_mutex_unlock(&g_audio_lock);
                          });
         });
@@ -885,6 +907,9 @@ int main(int argc, char **argv) {
     uint32_t frames_since_report = 0;
     bool was_flat = false;
     const useconds_t frame_interval = (useconds_t)(1000000.0 / (double)fps);
+
+    uint64_t watched_frames = atomic_load(&g_io_frames);
+    double frames_moved_time = 0.0;
 
     while (!g_should_exit) {
       float frame_max_db = spectrum_update();
@@ -937,6 +962,28 @@ int main(int argc, char **argv) {
       struct timespec now_spec;
       clock_gettime(CLOCK_MONOTONIC, &now_spec);
       double now = (double)now_spec.tv_sec + (double)now_spec.tv_nsec / 1e9;
+      if (frames_moved_time == 0.0) frames_moved_time = now;
+
+      // Stall watchdog. A healthy tap delivers frames continuously, silence
+      // included, so a frame count that stops moving means the capture chain is
+      // dead (coreaudiod restarted, a wake that never resumed the device, ...).
+      // Nothing else notices that, so rebuild it from scratch.
+      uint64_t io_frames = atomic_load(&g_io_frames);
+      if (io_frames != watched_frames) {
+        watched_frames = io_frames;
+        frames_moved_time = now;
+      } else if (now - frames_moved_time > kStallSeconds &&
+                 !atomic_exchange(&g_rebuild_pending, true)) {
+        log_msg("no audio frames for %.0fs; rebuilding tap and aggregate",
+                now - frames_moved_time);
+        frames_moved_time = now;
+        dispatch_async(listener_queue, ^{
+          pthread_mutex_lock(&g_audio_lock);
+          rebuild_locked();
+          pthread_mutex_unlock(&g_audio_lock);
+          atomic_store(&g_rebuild_pending, false);
+        });
+      }
 
       if (envelope_peak > kActiveThreshold) last_loud_time = now;
       bool should_be_active = (now - last_loud_time) < kIdleDelaySeconds;
