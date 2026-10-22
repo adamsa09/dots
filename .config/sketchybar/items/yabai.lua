@@ -34,7 +34,7 @@ local function build_workspace(workspace_id)
 		label = {
 			string = "›",
 			font = { size = 10 },
-			color = colors.grey,
+			color = colors.light_grey,
 			padding_left = 4,
 			padding_right = 2,
 		},
@@ -176,7 +176,7 @@ local function render_all()
 							drawing = true,
 							icon = {
 								string = workspace_id,
-								color = is_focused and colors.white or colors.grey,
+								color = is_focused and colors.white or colors.light_grey,
 							},
 						})
 						ui.ws_apps:set({

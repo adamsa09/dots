@@ -10,6 +10,9 @@ local colors = {
 	orange = 0xfff39660,
 	magenta = 0xffb39df3,
 	grey = 0xff7f8490,
+	-- Secondary text that has to read on top of a grey island: still a step down
+	-- from white, but far lighter than `grey`, which vanishes into the island.
+	light_grey = 0xffc8c9cc,
 	transparent = 0x00000000,
 
 	bar = {
@@ -21,7 +24,9 @@ local colors = {
 		bg = 0x00000000,
 		border = 0xff7f8490,
 	},
-	item_container_bg = 0x10e2e2e3,
+	-- A mid grey rather than a tint of white, so the islands still separate from a
+	-- light wallpaper instead of washing out into it.
+	item_container_bg = 0x8c8c8c8c,
 	item_container_border_bg = 0x40e2e2e3,
 
 	with_alpha = function(color, alpha)
@@ -43,7 +48,7 @@ colors.island = {
 -- Brighter, still-monochrome variant used to mark the currently focused
 -- workspace so it stands out from the rest without breaking the palette.
 colors.island_active = {
-	color = colors.with_alpha(colors.white, 0.14),
+	color = colors.with_alpha(0xff8c8c8c, 0.75),
 	border_color = colors.with_alpha(colors.white, 0.5),
 	border_width = 1,
 }
@@ -64,9 +69,9 @@ colors.audio = {
 -- dim so the bar never claims something is playing when it is not.
 colors.media = {
 	title = colors.white,
-	artist = colors.grey,
+	artist = colors.light_grey,
 	title_paused = colors.with_alpha(colors.white, 0.45),
-	artist_paused = colors.with_alpha(colors.grey, 0.55),
+	artist_paused = colors.with_alpha(colors.light_grey, 0.55),
 }
 
 return colors
