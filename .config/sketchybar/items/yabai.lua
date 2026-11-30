@@ -23,6 +23,15 @@ for i = 1, 20 do
 	workspace_order[i] = tostring(i)
 end
 
+-- Spaces 10+ are labelled A, B, C, … to match their alt+letter hotkeys in skhdrc.
+local function workspace_label(workspace_id)
+	local index = tonumber(workspace_id)
+	if index and index >= 10 then
+		return string.char(string.byte("A") + index - 10)
+	end
+	return workspace_id
+end
+
 local workspaces = {}
 
 local function build_workspace(workspace_id)
@@ -175,7 +184,7 @@ local function render_all()
 						ui.ws_icon:set({
 							drawing = true,
 							icon = {
-								string = workspace_id,
+								string = workspace_label(workspace_id),
 								color = is_focused and colors.white or colors.light_grey,
 							},
 						})

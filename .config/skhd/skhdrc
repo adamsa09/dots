@@ -35,6 +35,15 @@ alt + shift - 6 : yabai -m window --space 6
 alt + shift - 7 : yabai -m window --space 7
 alt + shift - 8 : yabai -m window --space 8
 alt + shift - 9 : yabai -m window --space 9
+# Spaces 10+ use letters (A = 10, B = 11, …), matching the bar's labels.
+# Stops at G because H/J/K/L are taken by window focus/swap.
+alt + shift - a : yabai -m window --space 10
+alt + shift - b : yabai -m window --space 11
+alt + shift - c : yabai -m window --space 12
+alt + shift - d : yabai -m window --space 13
+alt + shift - e : yabai -m window --space 14
+alt + shift - f : yabai -m window --space 15
+alt + shift - g : yabai -m window --space 16
 
 # Move focus between spaces
 alt - 1 : yabai -m space --focus 1
@@ -46,6 +55,13 @@ alt - 6 : yabai -m space --focus 6
 alt - 7 : yabai -m space --focus 7
 alt - 8 : yabai -m space --focus 8
 alt - 9 : yabai -m space --focus 9
+alt - a : yabai -m space --focus 10
+alt - b : yabai -m space --focus 11
+alt - c : yabai -m space --focus 12
+alt - d : yabai -m space --focus 13
+alt - e : yabai -m space --focus 14
+alt - f : yabai -m space --focus 15
+alt - g : yabai -m space --focus 16
 
 # Move the active space to a different monitor
 alt + shift - tab : yabai -m space --display next
