@@ -148,6 +148,7 @@ return {
 	[ [[Citrix Viewer]] ] = ":citrix:",
 	[ [[ClassIn]] ] = ":classin:",
 	[ [[Claude]] ] = ":claude:",
+	[ [[Claude Duet]] ] = ":claude:", -- local: no Claude Duet glyph upstream
 	[ [[CleanMyMac]] ] = ":cleanmymac:",
 	[ [[CleanMyMac X]] ] = ":cleanmymac:",
 	[ [[CleanMyMac 3]] ] = ":cleanmymac:",
