@@ -11,6 +11,9 @@ alt - 0x2B : yabai -m space --layout $(yabai -m query --spaces --space | jq -r '
 alt - 0x2F : ~/.config/skhd/stack_cycle.sh next
 alt + shift - 0x2F : ~/.config/skhd/stack_cycle.sh prev
 
+# Toggle floating for the focused window, centered on screen when floated
+alt + shift - space : yabai -m window --toggle float --grid 4:4:1:1:2:2
+
 # Move focus between windows
 alt - h : yabai -m window --focus west
 alt - j : yabai -m window --focus south
@@ -66,6 +69,9 @@ alt - g : yabai -m space --focus 16
 # Move the active space to a different monitor
 alt + shift - tab : yabai -m space --display next
 
-# Resize the focused window (alt+- shrinks, alt+= grows)
-alt - 0x1B : ~/.config/skhd/resize.sh shrink
-alt - 0x18 : ~/.config/skhd/resize.sh grow
+# Resize the focused window: alt+-/= shrinks/grows width,
+# alt+shift+-/= shrinks/grows height
+alt - 0x1B : ~/.config/skhd/resize.sh shrink h
+alt - 0x18 : ~/.config/skhd/resize.sh grow h
+alt + shift - 0x1B : ~/.config/skhd/resize.sh shrink v
+alt + shift - 0x18 : ~/.config/skhd/resize.sh grow v
