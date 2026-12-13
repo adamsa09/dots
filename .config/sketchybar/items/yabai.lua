@@ -3,7 +3,7 @@ local settings = require("settings")
 local app_icons = require("helpers.app_icons")
 
 local yabai_bin = settings.binaries.yabai
-local app_font = "sketchybar-app-font:Regular:" .. settings.font_sizes.app
+local app_font = "sketchybar-app-font-local:Regular:" .. settings.font_sizes.app
 
 local function trim(value)
 	return value and value:gsub("^%s*(.-)%s*$", "%1") or value

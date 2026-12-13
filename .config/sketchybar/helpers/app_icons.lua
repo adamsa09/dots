@@ -148,7 +148,7 @@ return {
 	[ [[Citrix Viewer]] ] = ":citrix:",
 	[ [[ClassIn]] ] = ":classin:",
 	[ [[Claude]] ] = ":claude:",
-	[ [[Claude Duet]] ] = ":claude:", -- local: no Claude Duet glyph upstream
+	[ [[Claude Duet]] ] = ":claude_duet:", -- local glyph, helpers/app_font_local
 	[ [[CleanMyMac]] ] = ":cleanmymac:",
 	[ [[CleanMyMac X]] ] = ":cleanmymac:",
 	[ [[CleanMyMac 3]] ] = ":cleanmymac:",
