@@ -76,5 +76,6 @@ return {
 		yabai = os.getenv("YABAI_BIN") or "/opt/homebrew/bin/yabai",
 		audio_level = config_dir .. "/helpers/event_providers/audio_level/bin/audio_level",
 		now_playing = config_dir .. "/helpers/now_playing.sh",
+		open_windows = config_dir .. "/helpers/open_windows/bin/open_windows",
 	},
 }

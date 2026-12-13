@@ -3,6 +3,7 @@ local settings = require("settings")
 local app_icons = require("helpers.app_icons")
 
 local yabai_bin = settings.binaries.yabai
+local open_windows_bin = settings.binaries.open_windows
 local app_font = "sketchybar-app-font-local:Regular:" .. settings.font_sizes.app
 
 local function trim(value)
@@ -120,30 +121,44 @@ local yabai_anchor = sbar.add("item", "yabai.anchor", {
 	padding_right = 0,
 })
 
--- Apps often keep a closed window alive by ordering it out (Strongbox's
--- Settings, menu-bar apps like Homerow or Wallper, tooltips). An ordered-out
--- window belongs to no space, so yabai reports it on its display's current
--- space with is-visible=false. A window on an on-screen space that is not
--- visible, minimized or hidden is one of these and gets no icon. The jq
--- query also drops tooltips (AXHelpTag) and invisible sticky overlays, which
--- yabai lists on every space.
-local function parse_workspace_apps(all_windows_output, visible_spaces)
+-- Apps often "close" a window by ordering it out and keeping it alive
+-- (Homerow, Strongbox's Settings, Spotify, Calendar). yabai still lists it
+-- on its last space, and on an inactive space it looks just like a real
+-- window. helpers/open_windows asks the window server which windows are
+-- actually open. Minimized windows and windows of hidden apps keep their
+-- icon too.
+local function parse_windows(windows_output)
+	local windows = {}
+	for line in windows_output:gmatch("[^\r\n]+") do
+		local wid, workspace_id, kept, app_name = line:match("^([^|]+)|([^|]+)|([^|]+)|(.+)$")
+		if wid then
+			table.insert(windows, {
+				wid = trim(wid),
+				workspace_id = trim(workspace_id),
+				kept = trim(kept) == "true",
+				app_name = trim(app_name),
+			})
+		end
+	end
+	return windows
+end
+
+local function parse_workspace_apps(windows, open_output)
+	local open = {}
+	for wid in open_output:gmatch("%d+") do
+		open[wid] = true
+	end
+
 	local workspace_apps = {}
 	local seen = {}
-
-	for line in all_windows_output:gmatch("[^\r\n]+") do
-		local workspace_id, shown, app_name = line:match("^([^|]+)|([^|]+)|(.+)$")
-		if workspace_id then
-			workspace_id = trim(workspace_id)
-			app_name = trim(app_name)
-			local ordered_out = trim(shown) ~= "true" and visible_spaces[workspace_id]
-			if app_name ~= "" and not ordered_out then
-				workspace_apps[workspace_id] = workspace_apps[workspace_id] or {}
-				seen[workspace_id] = seen[workspace_id] or {}
-				if not seen[workspace_id][app_name] then
-					seen[workspace_id][app_name] = true
-					table.insert(workspace_apps[workspace_id], app_name)
-				end
+	for _, window in ipairs(windows) do
+		local workspace_id, app_name = window.workspace_id, window.app_name
+		if app_name ~= "" and (window.kept or open[window.wid]) then
+			workspace_apps[workspace_id] = workspace_apps[workspace_id] or {}
+			seen[workspace_id] = seen[workspace_id] or {}
+			if not seen[workspace_id][app_name] then
+				seen[workspace_id][app_name] = true
+				table.insert(workspace_apps[workspace_id], app_name)
 			end
 		end
 	end
@@ -151,31 +166,29 @@ local function parse_workspace_apps(all_windows_output, visible_spaces)
 	return workspace_apps
 end
 
-local function parse_spaces(spaces_output)
-	local focused_workspace = nil
-	local visible_spaces = {}
+local function parse_focused_workspace(spaces_output)
 	for line in spaces_output:gmatch("[^\r\n]+") do
-		local workspace_id, has_focus, is_visible = line:match("^([^|]+)|([^|]+)|(.+)$")
-		if workspace_id then
-			workspace_id = trim(workspace_id)
-			if trim(has_focus) == "true" then
-				focused_workspace = workspace_id
-			end
-			if trim(is_visible) == "true" then
-				visible_spaces[workspace_id] = true
-			end
+		local workspace_id, has_focus = line:match("^([^|]+)|(.+)$")
+		if workspace_id and trim(has_focus) == "true" then
+			return trim(workspace_id)
 		end
 	end
-	return focused_workspace, visible_spaces
+	return nil
 end
 
 local function render_all()
-	yabai_exec("-m query --windows | jq -r '.[] | select(.role == \"AXWindow\" and (.[\"is-sticky\"] and (.[\"is-visible\"] | not) | not)) | \"\\(.space)|\\(.[\"is-visible\"] or .[\"is-minimized\"] or .[\"is-hidden\"])|\\(.app)\"'", function(all_windows_output)
-		yabai_exec("-m query --spaces | jq -r '.[] | \"\\(.index)|\\(.[\"has-focus\"])|\\(.[\"is-visible\"])\"'", function(spaces_output)
+	yabai_exec("-m query --windows | jq -r '.[] | select(.role == \"AXWindow\") | \"\\(.id)|\\(.space)|\\(.[\"is-visible\"] or .[\"is-minimized\"] or .[\"is-hidden\"])|\\(.app)\"'", function(windows_output)
+		local windows = parse_windows(windows_output)
+		local wids = {}
+		for _, window in ipairs(windows) do
+			table.insert(wids, window.wid)
+		end
+		sbar.exec(open_windows_bin .. " " .. table.concat(wids, " "), function(open_output)
+		yabai_exec("-m query --spaces | jq -r '.[] | \"\\(.index)|\\(.[\"has-focus\"])\"'", function(spaces_output)
 			yabai_exec("-m query --windows --window | jq -r '.app // empty'", function(focused_app_output)
-				local focused_workspace, visible_spaces = parse_spaces(spaces_output)
+				local focused_workspace = parse_focused_workspace(spaces_output)
 				local focused_app = trim(focused_app_output)
-				local workspace_apps = parse_workspace_apps(all_windows_output, visible_spaces)
+				local workspace_apps = parse_workspace_apps(windows, open_output)
 				local first_active = true
 
 				for _, workspace_id in ipairs(workspace_order) do
@@ -226,6 +239,7 @@ local function render_all()
 					end
 				end
 			end)
+		end)
 		end)
 	end)
 end
